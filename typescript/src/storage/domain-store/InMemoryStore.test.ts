@@ -1,4 +1,6 @@
+import { Change } from "../../model/Change";
 import { Delta } from "../../model/Delta";
+import { IrrationalStorageOperation } from "./BaseStore";
 import { InMemoryStore } from "./InMemoryStore";
 import { indexConfigs, DummyPage, DummyNote } from "sivkit/storage/test-utils";
 
@@ -142,5 +144,31 @@ describe("InMemoryStore", () => {
         stored.name = "Changed after find";
         expect((store.findOne({ id: "copy-test" }) as DummyPage).name).toBe("Mutated");
         expect(deltas.length).toBe(1);
+    });
+
+    test("applyDelta is atomic when a change fails", () => {
+        const kept = new DummyPage({ id: "keep", parent_id: '', name: "Original" });
+        store.insertOne(kept);
+        const deltas: Delta[] = [];
+        store.addOnChangesCallback((d: Delta) => deltas.push(d));
+
+        // The last change deletes a missing entity, after a create and an update
+        const renamed = new DummyPage({ id: "keep", parent_id: '', name: "Changed" });
+        const delta = Delta.fromChanges([
+            Change.create(new DummyPage({ id: "new", parent_id: '', name: "New" })),
+            Change.update(kept, renamed),
+            Change.delete(new DummyPage({ id: "missing", parent_id: '', name: "" })),
+        ]);
+        expect(() => store.applyDelta(delta)).toThrow(IrrationalStorageOperation);
+
+        // The earlier changes are undone and no listener saw them
+        expect(store.findOne({ id: "new" })).toBeUndefined();
+        expect((store.findOne({ id: "keep" }) as DummyPage).name).toBe("Original");
+        expect(deltas).toEqual([]);
+
+        // A skipped irrational operation is not a failure: the rest applies
+        store.applyDelta(delta, undefined, true);
+        expect(store.findOne({ id: "new" })).toBeDefined();
+        expect((store.findOne({ id: "keep" }) as DummyPage).name).toBe("Changed");
     });
 });

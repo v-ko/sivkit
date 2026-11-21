@@ -3,6 +3,8 @@
 import pytest
 
 from sivkit import Entity, entity_type
+from sivkit.storage.change import Change
+from sivkit.storage.delta import Delta
 from sivkit.storage.in_memory_store import InMemoryStore
 
 
@@ -80,3 +82,30 @@ def test_mutations_roll_back_when_listener_raises():
     kept = store.find_one(id="keep")
     assert kept is not None
     assert kept.name == "original"
+
+
+def test_apply_delta_is_atomic_when_a_change_fails():
+    store = InMemoryStore()
+    kept = _StoreTestEntity(id="keep", name="original")
+    store.insert_one(kept)
+    received = []
+    store.add_on_changes_callback(lambda d, o: received.append(d))
+
+    # The last change deletes a missing entity, after a create and an update
+    renamed = _StoreTestEntity(id="keep", name="changed")
+    delta = Delta.from_changes(
+        [
+            Change.create(_StoreTestEntity(id="new")),
+            Change.update(kept, renamed),
+            Change.delete(_StoreTestEntity(id="missing")),
+        ]
+    )
+    with pytest.raises(ValueError):
+        store.apply_delta(delta)
+
+    # The earlier changes are undone and no listener saw them
+    assert store.find_one(id="new") is None
+    kept = store.find_one(id="keep")
+    assert kept is not None
+    assert kept.name == "original"
+    assert received == []

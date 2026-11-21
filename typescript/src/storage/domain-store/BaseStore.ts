@@ -60,10 +60,7 @@ export abstract class Store {
             const wasApplying = this._applyingInternally;
             this._applyingInternally = true;
             try {
-                const changes = Array.from(delta.changes());
-                for (let i = changes.length - 1; i >= 0; i--) {
-                    this._applyChangeCore(changes[i].reversed());
-                }
+                this._undoCore(delta);
             } finally {
                 this._applyingInternally = wasApplying;
             }
@@ -109,6 +106,13 @@ export abstract class Store {
             this._fireOnChangesWithRollback(Delta.fromChanges([appliedChange]), origin);
         }
         return appliedChange;
+    }
+
+    protected _undoCore(applied: Delta): void {
+        const changes = Array.from(applied.changes());
+        for (let i = changes.length - 1; i >= 0; i--) {
+            this._applyChangeCore(changes[i].reversed());
+        }
     }
 
     protected _applyChangeCore(change: Change): Change {
@@ -160,7 +164,11 @@ export abstract class Store {
         return Delta.fromChanges(changes);
     }
 
-    /** Apply a delta, firing the callbacks once at the end with the given origin. */
+    /**
+     * Apply a delta, firing the callbacks once at the end with the given origin.
+     * Atomic: if a change or a callback throws, the store is left unchanged.
+     * Skipped irrational operations do not count as failures.
+     */
     applyDelta(delta: Delta, origin?: string, skipIrrationalOperations: boolean = false): Delta {
         this._assertInActionIfRequired();
         this._applyingInternally = true;
@@ -177,6 +185,9 @@ export abstract class Store {
                     }
                 }
             }
+        } catch (error) {
+            this._undoCore(appliedDelta);
+            throw error;
         } finally {
             this._applyingInternally = false;
         }

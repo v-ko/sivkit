@@ -53,8 +53,7 @@ class Store:
             was_applying = self._applying_internally
             self._applying_internally = True
             try:
-                for change in reversed(list(delta.changes())):
-                    self._apply_change_core(change.reversed())
+                self._undo_core(delta)
             finally:
                 self._applying_internally = was_applying
             reversed_delta = delta.reversed()
@@ -127,7 +126,10 @@ class Store:
         return Delta.from_changes(changes)
 
     def apply_delta(self, delta: Delta, origin: str | None = None) -> Delta:
-        """Apply all changes in a Delta to the store. Returns the applied delta."""
+        """Apply all changes in a Delta to the store. Returns the applied delta.
+
+        Atomic: if a change or a callback raises, the store is left unchanged.
+        """
         self._assert_in_action_if_required()
         self._applying_internally = True
 
@@ -136,12 +138,19 @@ class Store:
             for change in delta.changes():
                 applied_change = self._apply_change_core(change)
                 applied.add_change(applied_change)
+        except BaseException:
+            self._undo_core(applied)
+            raise
         finally:
             self._applying_internally = False
 
         if not applied.is_empty():
             self._fire_on_changes_with_rollback(applied, origin)
         return applied
+
+    def _undo_core(self, applied: Delta) -> None:
+        for change in reversed(list(applied.changes())):
+            self._apply_change_core(change.reversed())
 
     def _apply_change_core(self, change: Change) -> Change:
         """Apply a single change without firing on_changes."""
