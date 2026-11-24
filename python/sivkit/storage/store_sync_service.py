@@ -18,9 +18,15 @@ import logging
 from collections import deque
 from collections.abc import AsyncGenerator
 
-from sivkit.libs.model import dump_to_dict
+from sivkit.libs.model import dump_to_dict, get_schema_version
 from sivkit.storage.delta import Delta, DeltaData
 from sivkit.storage.in_memory_store import InMemoryStore
+from sivkit.storage.vcs_adapter import (
+    SchemaMismatchPolicy,
+    SchemaVersionMismatchError,
+)
+
+SCHEMA_VERSION_HEADER = "X-Sivkit-Schema-Version"
 
 log = logging.getLogger(__name__)
 
@@ -41,16 +47,48 @@ class StoreSyncService:
     every mutation is automatically broadcast.
     """
 
-    def __init__(self, store: InMemoryStore, buffer_size: int = 200) -> None:
+    def __init__(
+        self,
+        store: InMemoryStore,
+        buffer_size: int = 200,
+        on_schema_mismatch: SchemaMismatchPolicy = "reject",
+    ) -> None:
         self.store = store
+        self.on_schema_mismatch: SchemaMismatchPolicy = on_schema_mismatch
         self.delta_log: deque[tuple[int, DeltaData]] = deque(maxlen=buffer_size)
         self.seq: int = 0  # Sequential number of the last applied delta
         self._lock = asyncio.Lock()
         self._subscribers: set[asyncio.Queue] = set()
 
+    def check_schema_version(self, header_value: str | None) -> None:
+        """Apply on_schema_mismatch policy if a client's schema version is missing or differs."""
+        local_version = get_schema_version()
+        if header_value is None:
+            raise SchemaVersionMismatchError(
+                local_version, -1, f"Missing {SCHEMA_VERSION_HEADER} header"
+            )
+        try:
+            remote_version = int(header_value)
+        except ValueError as exc:
+            raise SchemaVersionMismatchError(
+                local_version,
+                -1,
+                f"Invalid {SCHEMA_VERSION_HEADER} header: {header_value!r}",
+            ) from exc
+        if remote_version != local_version:
+            if self.on_schema_mismatch == "buffer":
+                raise NotImplementedError(
+                    "Communication-boundary unknown-field buffering is not implemented yet"
+                )
+            raise SchemaVersionMismatchError(local_version, remote_version)
+
     def full_state(self) -> dict:
         entities = [dump_to_dict(e) for e in self.store.find()]
-        return {"seq": self.seq, "entities": entities}
+        return {
+            "seq": self.seq,
+            "schema_version": get_schema_version(),
+            "entities": entities,
+        }
 
     def on_store_changes(self, delta: Delta, origin: str | None = None) -> None:
         """Record a delta and notify all SSE subscribers.

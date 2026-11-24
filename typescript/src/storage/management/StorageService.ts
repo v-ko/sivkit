@@ -68,6 +68,7 @@ export interface StorageServiceInterface {
     getCommits: (projectId: string, commitIds: string[]) => Promise<CommitData[]>;
     commit: (projectId: string, deltaData: DeltaData, message: string) => Promise<CommitOperationResult>;
     sendToAddon: (projectId: string, addonName: string, message: unknown) => Promise<unknown>;
+    getAddonStates: (projectId: string) => Promise<Record<string, unknown>>;
 
     // File operations
     addFile: (projectId: string, blob: Blob, path: string) => Promise<AddFileResult>;
@@ -104,7 +105,15 @@ export interface ServiceErrorMessage {
     message: string;
 }
 
-export type StorageChannelMessage = LocalStorageUpdateMessage | ServiceErrorMessage;
+/** The full current state of one addon. Each message replaces the previous one. */
+export interface AddonStateMessage {
+    type: 'addonState';
+    projectId: string;
+    addon: string;
+    state: unknown;
+}
+
+export type StorageChannelMessage = LocalStorageUpdateMessage | ServiceErrorMessage | AddonStateMessage;
 
 export const LOCAL_STORAGE_UPDATE_CHANNEL = 'storage-service-local-storage-update-channel';
 
@@ -138,6 +147,7 @@ export class StorageService implements StorageServiceInterface {
     private _loads = new Map<string, Promise<void>>();
     private _teardowns = new Map<string, Promise<void>>();
     private _removals = new Map<string, Promise<void>>();
+    private _addonStates = new Map<string, Record<string, unknown>>();
     private _storageUpdateChannel: Channel;
     private _storageUpdateSubscription: Subscription | null = null;
 
@@ -161,6 +171,22 @@ export class StorageService implements StorageServiceInterface {
     /** Push a non-fatal error to all connected proxies. */
     reportError(message: string) {
         this._storageUpdateChannel.push({ type: 'error', message } as ServiceErrorMessage);
+    }
+
+    /** Push the full state of an addon to all connected proxies and retain it for late joiners. */
+    publishAddonState(projectId: string, addon: string, state: unknown) {
+        let projectStates = this._addonStates.get(projectId);
+        if (!projectStates) {
+            projectStates = {};
+            this._addonStates.set(projectId, projectStates);
+        }
+        projectStates[addon] = state;
+        this._storageUpdateChannel.push({ type: 'addonState', projectId, addon, state } as AddonStateMessage);
+    }
+
+    /** Return the latest published state of every addon for a project. */
+    async getAddonStates(projectId: string): Promise<Record<string, unknown>> {
+        return { ...(this._addonStates.get(projectId) ?? {}) };
     }
 
     test() {
@@ -195,6 +221,7 @@ export class StorageService implements StorageServiceInterface {
                     } finally {
                         delete this.repoManagers[projectId];
                         delete this.repoRefCounts[projectId];
+                        this._addonStates.delete(projectId);
                     }
                     throw error;
                 } finally {
@@ -263,6 +290,7 @@ export class StorageService implements StorageServiceInterface {
             } finally {
                 delete this.repoManagers[projectId];
                 delete this.repoRefCounts[projectId];
+                this._addonStates.delete(projectId);
             }
         }).finally(() => { this._teardowns.delete(projectId); });
         this._teardowns.set(projectId, teardown);

@@ -10,10 +10,16 @@ from typing import Any
 from sqlalchemy import Float, Insert, Text, delete, exists, insert, select, update
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
+from sivkit.libs.model import get_schema_version
 from sivkit.storage.commit import Commit, CommitMetadata
 from sivkit.storage.commit_graph import BranchMetadata, CommitGraph, CommitGraphData
 from sivkit.storage.sqlite_engine import create_sqlite_engine
-from sivkit.storage.vcs_adapter import InternalRepoUpdate, VcsAdapter
+from sivkit.storage.vcs_adapter import (
+    DEFAULT_SCHEMA_VERSION,
+    SCHEMA_VERSION_META_KEY,
+    InternalRepoUpdate,
+    VcsAdapter,
+)
 
 log = logging.getLogger(__name__)
 
@@ -45,6 +51,12 @@ class BranchRow(_Base):
     head_commit_id: Mapped[str | None] = mapped_column(Text)
 
 
+class MetaRow(_Base):
+    __tablename__ = "meta"
+    key: Mapped[str] = mapped_column(Text, primary_key=True)
+    value: Mapped[str] = mapped_column(Text)
+
+
 def _replace(model: type[_Base], **values: Any) -> Insert:
     # INSERT OR REPLACE (not an upsert): the row gets a new rowid, as with peewee.
     return insert(model).prefix_with("OR REPLACE").values(**values)
@@ -54,9 +66,12 @@ class SqliteVcsAdapter(VcsAdapter):
 
     def __init__(self, db_path: Path) -> None:
         self._db_path = Path(db_path)
+        is_new = not self._db_path.exists() or self._db_path.stat().st_size == 0
         self._engine = create_sqlite_engine(self._db_path)
         _Base.metadata.create_all(self._engine)
         self._session = sessionmaker(self._engine)
+        if is_new:
+            self.set_stored_schema_version(get_schema_version())
 
     # ------------------------------------------------------------------
     # VcsAdapter interface
@@ -158,6 +173,26 @@ class SqliteVcsAdapter(VcsAdapter):
             s.execute(delete(SnapshotRow))
             s.execute(delete(CommitRow))
             s.execute(delete(BranchRow))
+            s.execute(delete(MetaRow))
+
+    # ------------------------------------------------------------------
+    # Metadata / schema version
+    # ------------------------------------------------------------------
+
+    def get_meta(self, key: str) -> str | None:
+        with self._session() as s:
+            return s.scalar(select(MetaRow.value).where(MetaRow.key == key))
+
+    def set_meta(self, key: str, value: str) -> None:
+        with self._session.begin() as s:
+            s.execute(_replace(MetaRow, key=key, value=value))
+
+    def get_stored_schema_version(self) -> int:
+        raw = self.get_meta(SCHEMA_VERSION_META_KEY)
+        return int(raw) if raw is not None else DEFAULT_SCHEMA_VERSION
+
+    def set_stored_schema_version(self, version: int) -> None:
+        self.set_meta(SCHEMA_VERSION_META_KEY, str(version))
 
     # ------------------------------------------------------------------
     # Snapshot support

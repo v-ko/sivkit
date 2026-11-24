@@ -5,6 +5,20 @@ import { createId } from "../util/base";
 let entityLibrary: { [key: string]: typeof Entity<any> } = {};
 let _lastEntityId: number = 0
 
+export const DEFAULT_SCHEMA_VERSION = 1;
+let _schemaVersion: number = DEFAULT_SCHEMA_VERSION;
+
+export function getSchemaVersion(): number {
+    return _schemaVersion;
+}
+
+export function setSchemaVersion(version: number): void {
+    if (!Number.isInteger(version) || version < 1) {
+        throw new Error(`schemaVersion must be an integer >= 1, got ${version}`);
+    }
+    _schemaVersion = version;
+}
+
 
 let _reproducibleIds = false;
 export function setReproducibleIds(reproducible: boolean) {
@@ -39,20 +53,38 @@ function copyThreeLevelsDown(obj: any, depth: number = 0): any {
     return newObj;
 }
 
-export function entityType<T extends typeof Entity<S>, S extends EntityData>(name: string): any {
+/** Keys of `T` (excluding the `_data` brand) that are optional or allow `undefined`. */
+type UndefinedTopLevelKeys<T extends EntityData> = {
+    [K in Exclude<keyof T, '_data'>]-?: undefined extends T[K] ? K : never;
+}[Exclude<keyof T, '_data'>];
+
+type EntityDataOf<T> = T extends abstract new (...args: any[]) => Entity<infer D> ? D : never;
+
+/** Resolves to `T` when valid, or an error object type naming the offending fields. */
+type CheckedEntityClass<T extends abstract new (...args: any[]) => Entity<any>> =
+    [UndefinedTopLevelKeys<EntityDataOf<T>>] extends [never]
+        ? T
+        : {
+            readonly __entityTypeError: 'Top-level EntityData fields must be required and cannot allow undefined (use T | null instead)';
+            readonly __invalidFields: UndefinedTopLevelKeys<EntityDataOf<T>>;
+        };
+
+export function entityType(name: string) {
     /**
-     * The decorator for regiestering entities
+     * The decorator for registering entities.
+     * Rejects classes whose EntityData has optional or `undefined`-allowing top-level fields.
      */
-    // If 'name' is not a string - throw error
     if (typeof name !== 'string') {
         throw new Error('Entity type name must be a string');
     }
 
-    return function (entity_class: T): T {
-        entityLibrary[name] = entity_class;
-        (entity_class as any)._typeName = name;
-        return entity_class;
-    }
+    return function <T extends abstract new (...args: any[]) => Entity<any>>(
+        entityClass: CheckedEntityClass<T>,
+    ): void {
+        const cls = entityClass as unknown as typeof Entity<any>;
+        entityLibrary[name] = cls;
+        (cls as any)._typeName = name;
+    };
 }
 
 export function getEntityClassByName<T extends typeof Entity>(entity_class_name: string): T {

@@ -1,6 +1,14 @@
 import { Commit, CommitMetadataData } from "../version-control/Commit";
 import { openDB, DBSchema, IDBPDatabase, deleteDB } from 'idb';
-import { VcsAdapter, BranchMetadata, InternalRepoUpdate, CorruptVcsStoreError } from "./VcsAdapter";
+import {
+    VcsAdapter,
+    BranchMetadata,
+    InternalRepoUpdate,
+    CorruptVcsStoreError,
+    DEFAULT_SCHEMA_VERSION,
+    SCHEMA_VERSION_META_KEY,
+} from "./VcsAdapter";
+import { getSchemaVersion } from "../../model/Entity";
 import { DeltaData } from "../../model/Delta";
 import { CommitGraph } from "../version-control/CommitGraph";
 import { DebugConnectionTracker, wrapDbWithTransactionDebug } from "../management/DebugUtils";
@@ -45,6 +53,10 @@ interface RepoDB extends DBSchema {
         value: { commitId: string, delta: DeltaData };
         indexes: { 'by-commitId': string };
     };
+    meta: {
+        key: string;
+        value: { key: string; value: string };
+    };
 }
 
 export class IndexedDBVcsAdapter implements VcsAdapter {
@@ -68,15 +80,27 @@ export class IndexedDBVcsAdapter implements VcsAdapter {
             DBConstructor = DebugConnectionTracker.openDBWithTracking;
         }
 
-        this._db = await DBConstructor<RepoDB>(dbName, 1, {
-            upgrade(db) {
-                let branchesStore = db.createObjectStore('branches', { keyPath: 'name' });
-                let commitsStore = db.createObjectStore('commits', { keyPath: 'id' });
-                let deltasStore = db.createObjectStore('deltas', { keyPath: 'commitId' });
+        const initialSchemaVersion = getSchemaVersion();
+        this._db = await DBConstructor<RepoDB>(dbName, 2, {
+            upgrade(db, oldVersion) {
+                if (oldVersion < 1) {
+                    let branchesStore = db.createObjectStore('branches', { keyPath: 'name' });
+                    let commitsStore = db.createObjectStore('commits', { keyPath: 'id' });
+                    let deltasStore = db.createObjectStore('deltas', { keyPath: 'commitId' });
 
-                branchesStore.createIndex('by-name', 'name');
-                commitsStore.createIndex('by-id', 'id');
-                deltasStore.createIndex('by-commitId', 'commitId');
+                    branchesStore.createIndex('by-name', 'name');
+                    commitsStore.createIndex('by-id', 'id');
+                    deltasStore.createIndex('by-commitId', 'commitId');
+                }
+                if (oldVersion < 2) {
+                    const metaStore = db.createObjectStore('meta', { keyPath: 'key' });
+                    if (oldVersion === 0) {
+                        metaStore.put({
+                            key: SCHEMA_VERSION_META_KEY,
+                            value: String(initialSchemaVersion),
+                        });
+                    }
+                }
             },
             blocked() {
                 log.error(`IndexedDB blocked - another connection is still open`);
@@ -279,6 +303,24 @@ export class IndexedDBVcsAdapter implements VcsAdapter {
         }
 
         await tx.done;
+    }
+
+    async getMeta(key: string): Promise<string | null> {
+        const entry = await this.db.get('meta', key);
+        return entry ? entry.value : null;
+    }
+
+    async setMeta(key: string, value: string): Promise<void> {
+        await this.db.put('meta', { key, value });
+    }
+
+    async getStoredSchemaVersion(): Promise<number> {
+        const raw = await this.getMeta(SCHEMA_VERSION_META_KEY);
+        return raw !== null ? Number(raw) : DEFAULT_SCHEMA_VERSION;
+    }
+
+    async setStoredSchemaVersion(version: number): Promise<void> {
+        await this.setMeta(SCHEMA_VERSION_META_KEY, String(version));
     }
 
     async eraseStorage(): Promise<void> {

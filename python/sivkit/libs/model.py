@@ -14,6 +14,20 @@ log = logging.getLogger(__name__)
 _EntityT = TypeVar("_EntityT", bound="Entity")
 entity_library = {}
 
+DEFAULT_SCHEMA_VERSION = 1
+_schema_version: int = DEFAULT_SCHEMA_VERSION
+
+
+def get_schema_version() -> int:
+    return _schema_version
+
+
+def set_schema_version(version: int) -> None:
+    global _schema_version
+    if version < 1:
+        raise ValueError(f"schema_version must be >= 1, got {version}")
+    _schema_version = version
+
 
 _last_entity_id = 0
 
@@ -104,17 +118,27 @@ def dump_as_json(entity: Entity, ensure_ascii=False, **dump_kwargs):
 
 
 def load_from_dict(entity_dict: dict):
-    type_name = entity_dict.pop("type_name")
+    if "type_name" not in entity_dict:
+        raise ValueError("Entity dict is missing required field 'type_name'")
+    type_name = entity_dict["type_name"]
     cls = get_entity_class_by_name(type_name)
 
-    if not cls:
-        raise Exception(
-            f"Entity class {type_name} not found in entity "
-            "library. Have you added the @entity_type decorator?"
+    expected_fields = {a.name for a in attrs.fields(cls) if a.repr}
+    provided_fields = set(entity_dict.keys()) - {"type_name"}
+    missing = sorted(expected_fields - provided_fields)
+    unknown = sorted(provided_fields - expected_fields)
+    if missing or unknown:
+        parts = []
+        if missing:
+            parts.append(f"missing={missing}")
+        if unknown:
+            parts.append(f"unknown={unknown}")
+        raise ValueError(
+            f"Entity dict for {type_name!r} does not match model fields "
+            f"({', '.join(parts)})"
         )
 
-    field_names = {a.name for a in attrs.fields(cls)}
-    init_kwargs = {k: v for k, v in entity_dict.items() if k in field_names}
+    init_kwargs = {k: entity_dict[k] for k in expected_fields}
     return cls(**init_kwargs)
 
 
@@ -211,8 +235,7 @@ def transformed_entity(entity: Entity, change) -> Entity:
     """Return a new entity with an UPDATE applied, leaving the source unchanged.
 
     Reverse-only fields are removed and forward fields assigned. The resulting
-    entity is loaded through its model, so model defaults still apply to omitted
-    fields.
+    entity is validated strictly through ``load_from_dict``.
     """
     from sivkit.storage.change import ChangeTypes
 

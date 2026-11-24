@@ -1,75 +1,145 @@
+import { getSchemaVersion } from "../../model/Entity";
 import { Commit, CommitData } from "../version-control/Commit";
 import { CommitGraph, CommitGraphData } from "../version-control/CommitGraph";
-import { InternalRepoUpdate, VcsAdapter } from "./VcsAdapter";
+import {
+    CorruptVcsStoreError,
+    InternalRepoUpdate,
+    SCHEMA_VERSION_HEADER,
+    SCHEMA_VERSION_MISMATCH_HTTP_STATUS,
+    SchemaMismatchPolicy,
+    SchemaVersionMismatchError,
+    VcsAdapter,
+    VcsConflictError,
+} from "./VcsAdapter";
 import { buildRestApiAuthHeaders, RestApiAuthConfig } from "../rest-api/Auth";
 
-interface RepoUpdateData {
-    commitGraph: CommitGraphData;
-    upsertedCommits: CommitData[];
-}
+const DEFAULT_REQUEST_TIMEOUT_MS = 15000;
 
 export class RestApiVcsAdapter implements VcsAdapter {
     private _pathPrefix: string;
     private _localBranchName: string;
     private _baseUrl: string;
     private _auth: RestApiAuthConfig;
-    private _cachedCommitGraph: CommitGraph | null = null;
+    private _onSchemaMismatch: SchemaMismatchPolicy;
+    private _timeoutMs: number;
 
     constructor(
         pathPrefix: string,
         localBranchName: string,
         baseUrl: string,
         auth: RestApiAuthConfig,
+        onSchemaMismatch: SchemaMismatchPolicy = "reject",
+        timeoutMs: number = DEFAULT_REQUEST_TIMEOUT_MS,
     ) {
         this._pathPrefix = pathPrefix;
         this._localBranchName = localBranchName;
         this._baseUrl = baseUrl;
         this._auth = auth;
+        this._onSchemaMismatch = onSchemaMismatch;
+        this._timeoutMs = timeoutMs;
     }
 
     get localBranchName(): string {
         return this._localBranchName;
     }
 
-    private _headers(): HeadersInit {
-        return buildRestApiAuthHeaders(this._auth);
+    private _headers(): Record<string, string> {
+        return {
+            ...(buildRestApiAuthHeaders(this._auth) as Record<string, string>),
+            "Content-Type": "application/json",
+            [SCHEMA_VERSION_HEADER]: String(getSchemaVersion()),
+        };
     }
 
     private _url(path: string, params?: URLSearchParams): string {
-        const normalizedPath = path.startsWith("/") ? path : `/${path}`;
-        const url = new URL(`${this._baseUrl}${normalizedPath}`);
+        const prefix = this._pathPrefix.replace(/\/+$/, "");
+        const suffix = path.replace(/^\/+/, "");
+        const normalizedPrefix = prefix.startsWith("/") ? prefix : `/${prefix}`;
+        const url = new URL(`${this._baseUrl}${normalizedPrefix}/${suffix}`);
         if (params) {
             url.search = params.toString();
         }
         return url.toString();
     }
 
-    private async _getJson<T>(url: string): Promise<T> {
-        const response = await fetch(url, {
-            method: "GET",
-            headers: this._headers(),
-            cache: "no-store",
-        });
-
-        if (!response.ok) {
-            throw new Error(
-                `REST API request failed (${response.status} ${response.statusText}) for ${url}`,
-            );
+    private async _request<T>(
+        method: "GET" | "POST",
+        path: string,
+        body?: unknown,
+        params?: URLSearchParams,
+    ): Promise<T> {
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), this._timeoutMs);
+        const url = this._url(path, params);
+        try {
+            const response = await fetch(url, {
+                method,
+                headers: this._headers(),
+                cache: "no-store",
+                signal: controller.signal,
+                body: body === undefined ? undefined : JSON.stringify(body),
+            });
+            if (response.ok) {
+                return (await response.json()) as T;
+            }
+            const rawText = await response.text();
+            const message = `${response.status} ${rawText}`;
+            if (response.status === SCHEMA_VERSION_MISMATCH_HTTP_STATUS) {
+                let remoteVersion = -1;
+                try {
+                    const parsed = JSON.parse(rawText) as {
+                        local_version?: number;
+                        remote_version?: number;
+                        detail?: { local_version?: number; remote_version?: number };
+                    };
+                    const info = parsed.detail ?? parsed;
+                    remoteVersion = info.local_version ?? info.remote_version ?? -1;
+                } catch {
+                    // Fall back to unknown remote version
+                }
+                if (this._onSchemaMismatch === "buffer") {
+                    throw new Error(
+                        "Communication-boundary unknown-field buffering is not implemented yet",
+                    );
+                }
+                throw new SchemaVersionMismatchError(
+                    getSchemaVersion(),
+                    remoteVersion,
+                    message,
+                );
+            }
+            if (response.status === 422) {
+                try {
+                    const parsed = JSON.parse(rawText) as {
+                        detail?: { code?: string; message?: string };
+                    };
+                    if (parsed.detail?.code === "history_unreadable") {
+                        throw new CorruptVcsStoreError(
+                            `History database is unreadable: ${parsed.detail.message ?? message}`,
+                        );
+                    }
+                } catch (err) {
+                    if (err instanceof CorruptVcsStoreError) throw err;
+                }
+            }
+            if (response.status === 409) {
+                throw new VcsConflictError(message);
+            }
+            throw new Error(message);
+        } finally {
+            clearTimeout(timeout);
         }
-
-        return (await response.json()) as T;
     }
 
     async getCommitGraph(): Promise<CommitGraph> {
         const params = new URLSearchParams();
         params.set("branch", this._localBranchName);
-
-        const url = this._url(
-            `${this._pathPrefix}/commit-graph`,
+        const commitGraphData = await this._request<CommitGraphData>(
+            "GET",
+            "commit-graph",
+            undefined,
             params,
         );
-        const commitGraphData = await this._getJson<CommitGraphData>(url);
-        this._cachedCommitGraph = CommitGraph.fromData(commitGraphData);
         return CommitGraph.fromData(commitGraphData);
     }
 
@@ -77,18 +147,11 @@ export class RestApiVcsAdapter implements VcsAdapter {
         if (!ids || ids.length === 0) {
             return [];
         }
-
-        const params = new URLSearchParams();
-        params.set("branch", this._localBranchName);
-        for (const id of ids) {
-            params.append("ids", id);
-        }
-
-        const url = this._url(
-            `${this._pathPrefix}/commits`,
-            params,
+        const commitDataList = await this._request<CommitData[]>(
+            "POST",
+            "commits/batch",
+            { branch: this._localBranchName, ids },
         );
-        const commitDataList = await this._getJson<CommitData[]>(url);
         const commitDataById = new Map(commitDataList.map((c) => [c.id, c]));
 
         return ids.map((id) => {
@@ -98,6 +161,31 @@ export class RestApiVcsAdapter implements VcsAdapter {
             }
             return new Commit(commitData);
         });
+    }
+
+    async appendCommits(commits: Commit[]): Promise<string> {
+        const result = await this._request<{ head_id: string }>("POST", "commits", {
+            commits: commits.map((c) => c.data()),
+        });
+        return result.head_id;
+    }
+
+    async applyUpdateWithExpectedHead(
+        update: InternalRepoUpdate,
+        expectedHeadId: string,
+    ): Promise<string> {
+        const result = await this._request<{ head_id: string }>("POST", "update", {
+            update: {
+                added_commits: update.addedCommits.map((c) => c.data()),
+                removed_commits: update.removedCommits.map((c) => c.data()),
+                updated_commits: update.updatedCommits.map((c) => c.data()),
+                added_branches: update.addedBranches,
+                updated_branches: update.updatedBranches,
+                removed_branches: update.removedBranches,
+            },
+            expected_head: expectedHeadId,
+        });
+        return result.head_id;
     }
 
     async applyUpdate(update: InternalRepoUpdate): Promise<void> {
@@ -111,65 +199,13 @@ export class RestApiVcsAdapter implements VcsAdapter {
         if (!hasChanges) {
             return;
         }
-
-        const commitGraph = this._cachedCommitGraph
-            ? CommitGraph.fromData(this._cachedCommitGraph.data())
-            : await this.getCommitGraph();
-
-        update.removedCommits.forEach((commit) => {
-            commitGraph.removeCommit(commit.id);
-        });
-        update.updatedCommits.forEach((commit) => {
-            commitGraph.removeCommit(commit.id);
-            commitGraph.addCommit(commit.metadata());
-        });
-        update.addedCommits.forEach((commit) => {
-            commitGraph.addCommit(commit.metadata());
-        });
-        update.addedBranches.forEach((branch) => {
-            if (!commitGraph.branch(branch.name)) {
-                commitGraph.createBranch(branch.name);
-            }
-            commitGraph.setBranch(branch.name, branch.head_commit_id);
-        });
-        update.updatedBranches.forEach((branch) => {
-            commitGraph.setBranch(branch.name, branch.head_commit_id);
-        });
-        update.removedBranches.forEach((branch) => {
-            if (commitGraph.branch(branch.name)) {
-                commitGraph.removeBranch(branch.name);
-            }
-        });
-
-        const repoUpdateData: RepoUpdateData = {
-            commitGraph: commitGraph.data(),
-            upsertedCommits: [
-                ...update.addedCommits.map((commit) => commit.data()),
-                ...update.updatedCommits.map((commit) => commit.data()),
-            ],
-        };
-
-        await this.applyRepoUpdateData(repoUpdateData);
-        this._cachedCommitGraph = commitGraph;
+        const graph = await this.getCommitGraph();
+        const expectedHead = graph.branch(this._localBranchName)?.head_commit_id ?? "";
+        await this.applyUpdateWithExpectedHead(update, expectedHead);
     }
 
-    private async applyRepoUpdateData(updateData: RepoUpdateData): Promise<void> {
-        const url = this._url(
-            `${this._pathPrefix}/repo-update`,
-        );
-        const response = await fetch(url, {
-            method: "POST",
-            headers: {
-                ...this._headers(),
-                "Content-Type": "application/json",
-            },
-            body: JSON.stringify(updateData),
-        });
-        if (!response.ok) {
-            throw new Error(
-                `Failed to apply repo update (${response.status} ${response.statusText})`,
-            );
-        }
+    async postAction<T = unknown>(path: string, body?: unknown): Promise<T> {
+        return this._request<T>("POST", path, body);
     }
 
     close(): void {
@@ -177,7 +213,6 @@ export class RestApiVcsAdapter implements VcsAdapter {
     }
 
     async eraseStorage(): Promise<void> {
-        // Read-only adapter does not own persistent storage.
+        // Remote adapter does not own persistent storage.
     }
-
 }

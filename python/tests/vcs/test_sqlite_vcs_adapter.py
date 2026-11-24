@@ -54,3 +54,25 @@ def test_snapshot_save_and_load(DummyPage, adapter):
 
     adapter.delete_snapshot(commit.id)
     assert adapter.load_snapshot(commit.id) is None
+
+
+def test_schema_version_meta_defaults_and_persists(tmp_path):
+    db_path = tmp_path / "versioned.db"
+    # Fresh DB automatically stamps schema_version = 1
+    adapter = SqliteVcsAdapter(db_path)
+    assert adapter.get_meta("schema_version") == "1"
+    assert adapter.get_stored_schema_version() == 1
+
+    # Updating schema_version persists across reopen
+    adapter.set_stored_schema_version(3)
+    adapter.close()
+
+    reopened = SqliteVcsAdapter(db_path)
+    try:
+        assert reopened.get_stored_schema_version() == 3
+        # Erasing storage clears meta; missing key defaults back to 1
+        reopened.erase_storage()
+        assert reopened.get_meta("schema_version") is None
+        assert reopened.get_stored_schema_version() == 1
+    finally:
+        reopened.close()

@@ -6,12 +6,15 @@ import logging
 from typing import Any
 
 from sivkit.storage.base_store import Store
+from sivkit.storage.vcs_adapter import SchemaVersionMismatchError
 from sivkit.storage.websocket_sync_service import WebSocketSyncService
 
 log = logging.getLogger(__name__)
 
 # WebSocket close code sent when the sync service already serves a client.
 SESSION_ACTIVE_CLOSE_CODE = 4409
+# WebSocket close code sent when peer schema versions do not match (mirrors HTTP 426).
+SCHEMA_VERSION_MISMATCH_CLOSE_CODE = 4426
 
 try:
     from starlette.websockets import WebSocket, WebSocketDisconnect
@@ -66,5 +69,10 @@ class StarletteSyncEndpoint:
 
         try:
             await self._sync.run(send, receive)
+        except* SchemaVersionMismatchError as eg:
+            await websocket.close(
+                code=SCHEMA_VERSION_MISMATCH_CLOSE_CODE,
+                reason=str(eg.exceptions[0]),
+            )
         except* WebSocketDisconnect:
             pass

@@ -2,10 +2,31 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
+from sivkit.libs.model import DEFAULT_SCHEMA_VERSION
 from sivkit.storage.commit import Commit, CommitMetadata
 from sivkit.storage.commit_graph import BranchMetadata, CommitGraph
+
+SCHEMA_VERSION_META_KEY = "schema_version"
+SchemaMismatchPolicy = Literal["reject", "buffer"]
+
+
+class SchemaVersionMismatchError(Exception):
+    """Raised when two peers or a client and store have different schema versions."""
+
+    def __init__(
+        self,
+        local_version: int,
+        remote_version: int,
+        message: str | None = None,
+    ) -> None:
+        self.local_version = local_version
+        self.remote_version = remote_version
+        super().__init__(
+            message
+            or f"Schema version mismatch: local={local_version}, remote={remote_version}"
+        )
 
 
 @dataclass
@@ -35,3 +56,9 @@ class VcsAdapter(ABC):
 
     @abstractmethod
     def erase_storage(self) -> None: ...
+
+    def get_stored_schema_version(self) -> int:
+        return DEFAULT_SCHEMA_VERSION
+
+    def set_stored_schema_version(self, version: int) -> None:
+        raise NotImplementedError

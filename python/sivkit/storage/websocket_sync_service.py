@@ -50,10 +50,14 @@ from enum import Enum
 from typing import Any
 
 from sivkit.libs.action import action
-from sivkit.libs.model import dump_to_dict, load_from_dict
+from sivkit.libs.model import dump_to_dict, get_schema_version, load_from_dict
 from sivkit.storage.base_store import Store
 from sivkit.storage.change import Change
 from sivkit.storage.delta import Delta, DeltaData
+from sivkit.storage.vcs_adapter import (
+    SchemaMismatchPolicy,
+    SchemaVersionMismatchError,
+)
 
 log = logging.getLogger(__name__)
 
@@ -114,6 +118,7 @@ class WebSocketSyncService:
         role: str,  # 'authority' | 'receiver'
         mode: SyncMode = SyncMode.OT,
         on_ready: Callable[[], None] | None = None,
+        on_schema_mismatch: SchemaMismatchPolicy = "reject",
     ) -> None:
         if role not in ("authority", "receiver"):
             raise ValueError(f"role must be 'authority' or 'receiver', got {role!r}")
@@ -122,6 +127,7 @@ class WebSocketSyncService:
         self.role = role
         self.mode = mode
         self._on_ready = on_ready
+        self.on_schema_mismatch: SchemaMismatchPolicy = on_schema_mismatch
 
         self._seq: int = 0
         # Recreated per session: a queue is bound to the loop that first awaits it.
@@ -514,9 +520,26 @@ class WebSocketSyncService:
 
     def _full_state_message(self) -> dict[str, Any]:
         entities = [dump_to_dict(e) for e in self._store.find()]
-        return {"type": "full_state", "seq": self._seq, "entities": entities}
+        return {
+            "type": "full_state",
+            "seq": self._seq,
+            "schema_version": get_schema_version(),
+            "entities": entities,
+        }
 
     def _handle_full_state(self, msg: dict[str, Any]) -> None:
+        local_version = get_schema_version()
+        if "schema_version" not in msg or msg["schema_version"] is None:
+            raise SchemaVersionMismatchError(
+                local_version, -1, "Missing schema_version in full_state"
+            )
+        remote_version = int(msg["schema_version"])
+        if remote_version != local_version:
+            if self.on_schema_mismatch == "buffer":
+                raise NotImplementedError(
+                    "Communication-boundary unknown-field buffering is not implemented yet"
+                )
+            raise SchemaVersionMismatchError(local_version, remote_version)
         self._seq = msg.get("seq", 0)
         entities = [load_from_dict(d) for d in msg.get("entities", [])]
         self._store.clear()

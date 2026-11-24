@@ -1,11 +1,22 @@
+import { getSchemaVersion } from "../../model/Entity";
 import { Commit } from "../version-control/Commit";
 import { CommitGraph } from "../version-control/CommitGraph";
-import { VcsAdapter, InternalRepoUpdate } from "./VcsAdapter";
+import {
+    VcsAdapter,
+    InternalRepoUpdate,
+    DEFAULT_SCHEMA_VERSION,
+    SCHEMA_VERSION_META_KEY,
+} from "./VcsAdapter";
 
 
 export class InMemoryVcsAdapter implements VcsAdapter {
     private _commitGraph: CommitGraph = new CommitGraph();
     private _commitById: Map<string, Commit> = new Map();
+    private _meta: Map<string, string> = new Map();
+
+    constructor() {
+        this._meta.set(SCHEMA_VERSION_META_KEY, String(getSchemaVersion()));
+    }
 
     async getCommitGraph(): Promise<CommitGraph> {
         return CommitGraph.fromData(this._commitGraph.data());
@@ -72,6 +83,15 @@ export class InMemoryVcsAdapter implements VcsAdapter {
         }
     }
 
+    async getStoredSchemaVersion(): Promise<number> {
+        const raw = this._meta.get(SCHEMA_VERSION_META_KEY);
+        return raw !== undefined ? Number(raw) : DEFAULT_SCHEMA_VERSION;
+    }
+
+    async setStoredSchemaVersion(version: number): Promise<void> {
+        this._meta.set(SCHEMA_VERSION_META_KEY, String(version));
+    }
+
     close(): void {
         // Nothing to do for in-memory storage
     }
@@ -79,5 +99,6 @@ export class InMemoryVcsAdapter implements VcsAdapter {
     async eraseStorage(): Promise<void> {
         this._commitGraph = new CommitGraph();
         this._commitById = new Map();
+        this._meta.clear();
     }
 }

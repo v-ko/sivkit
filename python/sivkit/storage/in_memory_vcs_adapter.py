@@ -2,9 +2,15 @@ from __future__ import annotations
 
 import logging
 
+from sivkit.libs.model import get_schema_version
 from sivkit.storage.commit import Commit
 from sivkit.storage.commit_graph import CommitGraph
-from sivkit.storage.vcs_adapter import InternalRepoUpdate, VcsAdapter
+from sivkit.storage.vcs_adapter import (
+    DEFAULT_SCHEMA_VERSION,
+    SCHEMA_VERSION_META_KEY,
+    InternalRepoUpdate,
+    VcsAdapter,
+)
 
 log = logging.getLogger(__name__)
 
@@ -13,6 +19,9 @@ class InMemoryVcsAdapter(VcsAdapter):
     def __init__(self) -> None:
         self._commit_graph = CommitGraph()
         self._commit_by_id: dict[str, Commit] = {}
+        self._meta: dict[str, str] = {
+            SCHEMA_VERSION_META_KEY: str(get_schema_version())
+        }
 
     def get_commit_graph(self) -> CommitGraph:
         return CommitGraph.from_data(self._commit_graph.data())
@@ -66,3 +75,11 @@ class InMemoryVcsAdapter(VcsAdapter):
     def erase_storage(self) -> None:
         self._commit_graph = CommitGraph()
         self._commit_by_id.clear()
+        self._meta.clear()
+
+    def get_stored_schema_version(self) -> int:
+        raw = self._meta.get(SCHEMA_VERSION_META_KEY)
+        return int(raw) if raw is not None else DEFAULT_SCHEMA_VERSION
+
+    def set_stored_schema_version(self, version: int) -> None:
+        self._meta[SCHEMA_VERSION_META_KEY] = str(version)

@@ -6,10 +6,12 @@ from contextlib import aclosing, asynccontextmanager
 import pytest
 
 from sivkit import Entity, entity_type
+from sivkit.libs.model import get_schema_version, set_schema_version
 from sivkit.storage.change import Change
 from sivkit.storage.delta import Delta
 from sivkit.storage.in_memory_store import InMemoryStore
 from sivkit.storage.store_sync_service import STALE, StoreSyncService
+from sivkit.storage.vcs_adapter import SchemaVersionMismatchError
 
 
 @entity_type
@@ -46,7 +48,7 @@ def test_full_state_empty():
     store = InMemoryStore()
     sss = StoreSyncService(store)
     state = sss.full_state()
-    assert state == {"seq": 0, "entities": []}
+    assert state == {"seq": 0, "schema_version": 1, "entities": []}
 
 
 def test_full_state_with_entities():
@@ -57,6 +59,7 @@ def test_full_state_with_entities():
     state = sss.full_state()
     assert state == {
         "seq": 0,
+        "schema_version": 1,
         "entities": [
             {
                 "id": "e1",
@@ -67,6 +70,24 @@ def test_full_state_with_entities():
             }
         ],
     }
+
+
+def test_check_schema_version():
+    prev = get_schema_version()
+    set_schema_version(2)
+    try:
+        sss = StoreSyncService(InMemoryStore())
+        sss.check_schema_version("2")
+        with pytest.raises(SchemaVersionMismatchError) as exc_info:
+            sss.check_schema_version(None)
+        assert exc_info.value.local_version == 2
+        assert exc_info.value.remote_version == -1
+        with pytest.raises(SchemaVersionMismatchError) as exc_info:
+            sss.check_schema_version("1")
+        assert exc_info.value.local_version == 2
+        assert exc_info.value.remote_version == 1
+    finally:
+        set_schema_version(prev)
 
 
 def test_store_change_create():

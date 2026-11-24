@@ -24,7 +24,12 @@
 
 import { getLogger } from "../../logging";
 import { Delta, DeltaData } from "../../model/Delta";
-import { SerializedEntityData, loadFromDict, dumpToDict } from "../../model/Entity";
+import { SerializedEntityData, getSchemaVersion, loadFromDict, dumpToDict } from "../../model/Entity";
+import {
+    SCHEMA_VERSION_MISMATCH_WS_CLOSE_CODE,
+    SchemaMismatchPolicy,
+    SchemaVersionMismatchError,
+} from "../repository/VcsAdapter";
 import { StoreSyncServiceBase } from "./StoreSyncServiceBase";
 
 const log = getLogger('WebSocketSyncService');
@@ -35,6 +40,7 @@ export type WebSocketSyncServiceRole = 'authority' | 'receiver';
 
 /** Close code the authority sends when it already serves another client. */
 export const SESSION_ACTIVE_CLOSE_CODE = 4409;
+export { SCHEMA_VERSION_MISMATCH_WS_CLOSE_CODE, SchemaVersionMismatchError };
 
 export class WebSocketClosedError extends Error {
     constructor(public code: number, reason: string) {
@@ -50,6 +56,8 @@ export interface WebSocketSyncServiceConfig {
     url: string;
     /** Optional sub-protocols to pass to the WebSocket constructor. */
     protocols?: string[];
+    /** How to handle a remote peer with a different schema version (defaults to 'reject'). */
+    onSchemaMismatch?: SchemaMismatchPolicy;
     onDisconnected?: () => void;
 }
 
@@ -60,7 +68,7 @@ interface PendingAck {
 }
 
 type WsSyncMessage =
-    | { type: 'full_state'; seq: number; entities: SerializedEntityData[] }
+    | { type: 'full_state'; seq: number; schema_version: number; entities: SerializedEntityData[] }
     | { type: 'delta'; seq: number; base_seq: number; delta: DeltaData }
     | { type: 'ack'; seq: number }
     | { type: 'reject'; seq: number; server_seq: number };
@@ -70,6 +78,7 @@ export class WebSocketSyncService extends StoreSyncServiceBase {
     private _role: WebSocketSyncServiceRole;
     private _url: string;
     private _protocols: string[] | undefined;
+    private _onSchemaMismatch: SchemaMismatchPolicy;
     private _onDisconnected: (() => void) | undefined;
     private _seq: number = 0;
     private _pendingAcks: Map<number, PendingAck> = new Map();
@@ -79,6 +88,7 @@ export class WebSocketSyncService extends StoreSyncServiceBase {
         this._role = config.role;
         this._url = config.url;
         this._protocols = config.protocols;
+        this._onSchemaMismatch = config.onSchemaMismatch ?? 'reject';
         this._onDisconnected = config.onDisconnected;
     }
 
@@ -118,7 +128,17 @@ export class WebSocketSyncService extends StoreSyncServiceBase {
                         ws.close();
                         return;
                     }
-                    this._handleFullState(msg);
+                    try {
+                        this._handleFullState(msg);
+                    } catch (err) {
+                        if (err instanceof SchemaVersionMismatchError) {
+                            ws.close(SCHEMA_VERSION_MISMATCH_WS_CLOSE_CODE, err.message);
+                        } else {
+                            ws.close();
+                        }
+                        reject(err);
+                        return;
+                    }
                     handshakeComplete = true;
                     resolve();
                     return;
@@ -247,10 +267,25 @@ export class WebSocketSyncService extends StoreSyncServiceBase {
         for (const entity of this.store.find({})) {
             entities.push(dumpToDict(entity));
         }
-        this._send({ type: 'full_state', seq: this._seq, entities });
+        this._send({
+            type: 'full_state',
+            seq: this._seq,
+            schema_version: getSchemaVersion(),
+            entities,
+        });
     }
 
-    private _handleFullState(msg: { seq: number; entities: SerializedEntityData[] }): void {
+    private _handleFullState(msg: { seq: number; schema_version?: number; entities: SerializedEntityData[] }): void {
+        const localVersion = getSchemaVersion();
+        if (msg.schema_version === undefined || msg.schema_version === null) {
+            throw new SchemaVersionMismatchError(localVersion, -1, 'Missing schema_version in full_state');
+        }
+        if (msg.schema_version !== localVersion) {
+            if (this._onSchemaMismatch === 'buffer') {
+                throw new Error('Communication-boundary unknown-field buffering is not implemented yet');
+            }
+            throw new SchemaVersionMismatchError(localVersion, msg.schema_version);
+        }
         this._seq = msg.seq ?? 0;
         const entities = (msg.entities ?? []).map(
             (d: SerializedEntityData) => loadFromDict(d)

@@ -89,5 +89,19 @@
       [{"id":"note","parent_id":"","type_name":"TestNote","x":0,"y":0,"width":0,"height":0,"content":"third","color":[],"tags":["new"]}]
     ],
     "check_composition": true
+  },
+  {
+    "name": "move-before-parent-create",
+    "entities": [
+      {"id":"home","parent_id":"","type_name":"TestPage","name":"home"},
+      {"id":"note","parent_id":"home","type_name":"TestNote","x":0,"y":0,"width":0,"height":0,"content":"note","color":[],"tags":[]}
+    ],
+    "deltas": [
+      {
+        "note":["note",{"parent_id":"home"},{"parent_id":"inner"}],
+        "inner":["inner",{},{"id":"inner","parent_id":"outer","type_name":"TestPage","name":"inner"}],
+        "outer":["outer",{},{"id":"outer","parent_id":"","type_name":"TestPage","name":"outer"}]
+      }
+    ]
   }
 ]

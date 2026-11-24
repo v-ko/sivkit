@@ -47,6 +47,8 @@ export interface StorageProxyState {
     activeProjectId: string | null;
     lastError: StorageProxyError | null;
     errors: StorageProxyError[];
+    /** The last published state of each addon of the active project. */
+    addonStates: Record<string, unknown>;
     degraded: boolean;
     degradedReason: string | null;
 }
@@ -58,6 +60,7 @@ export function createInitialStorageProxyState(): StorageProxyState {
         activeProjectId: null,
         lastError: null,
         errors: [],
+        addonStates: {},
         degraded: false,
         degradedReason: null,
     };
@@ -100,6 +103,7 @@ export class StorageServiceProxy {
                 ...this.state,
                 lastError: this.state.lastError ? { ...this.state.lastError } : null,
                 errors: [...this.state.errors],
+                addonStates: { ...this.state.addonStates },
             });
         }
     }
@@ -157,6 +161,10 @@ export class StorageServiceProxy {
             case 'error':
                 this.reportError(msg.message);
                 break;
+            case 'addonState':
+                if (msg.projectId !== this.state.activeProjectId) break;
+                this._setState({ addonStates: { ...this.state.addonStates, [msg.addon]: msg.state } });
+                break;
         }
     }
 
@@ -212,14 +220,18 @@ export class StorageServiceProxy {
         projectUri?: string,
     ): Promise<void> {
         log.info('Loading project', projectId);
-        this._setState({ activeProjectId: projectId, projectPhase: 'attaching' });
+        this._setState({ activeProjectId: projectId, projectPhase: 'attaching', addonStates: {} });
         try {
             await this.service.loadProject(projectId, projectStorageConfig, projectUri);
+            const initialAddonStates = await this.service.getAddonStates(projectId);
             if (commitNotify) this._projectUpdateCallbacks.set(projectId, commitNotify);
-            this._setState({ projectPhase: 'attached' });
+            this._setState({
+                projectPhase: 'attached',
+                addonStates: { ...initialAddonStates, ...this.state.addonStates },
+            });
         } catch (error) {
             this._projectUpdateCallbacks.delete(projectId);
-            this._setState({ activeProjectId: null, projectPhase: 'detached' });
+            this._setState({ activeProjectId: null, projectPhase: 'detached', addonStates: {} });
             throw error;
         }
     }
@@ -233,7 +245,7 @@ export class StorageServiceProxy {
         } finally {
             this._projectUpdateCallbacks.delete(projectId);
             if (isActive) {
-                this._setState({ activeProjectId: null, projectPhase: 'detached' });
+                this._setState({ activeProjectId: null, projectPhase: 'detached', addonStates: {} });
             }
         }
     }

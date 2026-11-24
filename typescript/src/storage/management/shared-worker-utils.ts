@@ -37,6 +37,9 @@ function createLoggedStorageServiceBridge(storageService: StorageServiceInterfac
         sendToAddon: async (projectId, addonName, message) => {
             return logWorkerOperation('sendToAddon', `projectId=${projectId} addon=${addonName}`, () => storageService.sendToAddon(projectId, addonName, message));
         },
+        getAddonStates: async (projectId) => {
+            return logWorkerOperation('getAddonStates', `projectId=${projectId}`, () => storageService.getAddonStates(projectId));
+        },
         addFile: async (projectId, blob, path) => {
             return logWorkerOperation('addFile', `projectId=${projectId} path=${path} size=${blob.size}`, () => storageService.addFile(projectId, blob, path));
         },

@@ -130,9 +130,8 @@ class TodoActions {
     @action
     toggleDone(todoId: string) {
         const todo = store.findOne({ id: todoId }) as Todo;
-        const updated = todo.copy();
-        updated.replace({ done: !todo.done });
-        store.updateOne(updated);  // → projected into view state after the root action
+        todo.replace({ done: !todo.done });
+        store.updateOne(todo);  // → projected into view state after the root action
     }
 
     @action

@@ -9,6 +9,7 @@ import pytest
 from sivkit import Entity, entity_type
 from sivkit.storage.delta import Delta
 from sivkit.storage.in_memory_store import InMemoryStore
+from sivkit.storage.vcs_adapter import SchemaVersionMismatchError
 from sivkit.storage.websocket_sync_service import WebSocketSyncService
 
 
@@ -214,3 +215,27 @@ async def test_run_raises_if_already_running(connected_pair):
         (send, receive), _ = _channel_pair()
         with pytest.raises(RuntimeError, match="already-running"):
             await authority.run(send, receive)
+
+
+@pytest.mark.asyncio
+async def test_handshake_rejects_schema_version_mismatch():
+    receiver = WebSocketSyncService(InMemoryStore(), role="receiver")
+    messages = [{"type": "full_state", "seq": 0, "schema_version": 2, "entities": []}]
+
+    async def send(_msg):
+        pass
+
+    async def receive():
+        return messages.pop(0)
+
+    with pytest.raises(SchemaVersionMismatchError) as exc_info:
+        await asyncio.wait_for(receiver.run(send, receive), timeout=1)
+    assert exc_info.value.local_version == 1
+    assert exc_info.value.remote_version == 2
+
+    # Missing schema_version is also rejected
+    messages = [{"type": "full_state", "seq": 0, "entities": []}]
+    with pytest.raises(SchemaVersionMismatchError) as exc_info:
+        await asyncio.wait_for(receiver.run(send, receive), timeout=1)
+    assert exc_info.value.local_version == 1
+    assert exc_info.value.remote_version == -1

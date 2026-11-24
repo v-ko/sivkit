@@ -1,5 +1,5 @@
 import { DummyNote } from 'sivkit/storage/test-utils';
-import { dumpToDict, loadFromDict, transformedEntity } from './Entity';
+import { Entity, EntityData, dumpToDict, entityType, loadFromDict, transformedEntity } from './Entity';
 import { Change } from './Change';
 
 
@@ -48,4 +48,30 @@ test('Entity application removes fields while updating others without mutating t
     const changed = transformedEntity(entity, new Change(['e', { testProp: 'old', parent_id: 'parent' }, { parent_id: 'next' }]));
     expect(dumpToDict(changed)).toEqual({ id: 'e', parent_id: 'next', type_name: 'DummyNote' });
     expect(entity.testProp).toBe('old');
+});
+
+test('@entityType rejects optional or undefined-allowing top-level fields at compile time', () => {
+    interface NullableData extends EntityData {
+        label: string | null;
+    }
+    @entityType('_NullableCompileCheck')
+    class NullableEntity extends Entity<NullableData> {}
+
+    interface OptionalFieldData extends EntityData {
+        label?: string;
+    }
+    // @ts-expect-error Top-level optional field must be rejected by @entityType
+    @entityType('_OptionalCompileCheck')
+    class OptionalFieldEntity extends Entity<OptionalFieldData> {}
+
+    interface ExplicitUndefinedData extends EntityData {
+        label: string | undefined;
+    }
+    // @ts-expect-error Top-level field allowing undefined must be rejected by @entityType
+    @entityType('_UndefinedCompileCheck')
+    class ExplicitUndefinedEntity extends Entity<ExplicitUndefinedData> {}
+
+    expect(NullableEntity).toBeDefined();
+    expect(OptionalFieldEntity).toBeDefined();
+    expect(ExplicitUndefinedEntity).toBeDefined();
 });

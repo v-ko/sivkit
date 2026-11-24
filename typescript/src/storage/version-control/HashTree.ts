@@ -409,8 +409,13 @@ export async function buildHashTree(store: Store): Promise<HashTree> {
 }
 
 export async function updateHashTree(tree: HashTree, store: Store, delta: Delta) {
-    // For deletions - remove the node
-    for (let change of delta.changes()) {
+    // Key order in a delta carries no meaning, but a moved node needs its new parent in the tree.
+    const changes = [...delta.changes()];
+    const createsFirst = [
+        ...changes.filter(change => change.isCreate()),
+        ...changes.filter(change => !change.isCreate()),
+    ];
+    for (let change of createsFirst) {
         let changeType = change.type();
         let entity = store.findOne({ id: change.entityId });
 
@@ -434,16 +439,16 @@ export async function updateHashTree(tree: HashTree, store: Store, delta: Delta)
 
             // Handle reparenting: if parent_id changed, move the node
             if (node.parentId !== entity.parentId) {
-                let oldParent = tree.nodes[node.parentId];
-                if (oldParent) {
-                    oldParent.removeChild(node);
-                }
                 let newParent = tree.nodes[entity.parentId];
                 if (!newParent) {
                     throw Error(
                         `New parent '${entity.parentId}' not found for ` +
                         `reparented entity ${change.entityId}`
                     );
+                }
+                let oldParent = tree.nodes[node.parentId];
+                if (oldParent) {
+                    oldParent.removeChild(node);
                 }
                 node.parentId = entity.parentId;
                 newParent.addChild(node);

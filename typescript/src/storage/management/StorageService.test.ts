@@ -141,12 +141,14 @@ describe("StorageService base functionality", () => {
     test("loadProject updates project phase on success and resets it on failure", async () => {
         (storageService as any)._service = {
             loadProject: jest.fn(async () => { }),
+            getAddonStates: jest.fn(async () => ({ HistoryAddon: { recording: 'recording' } })),
             disconnect: jest.fn(),
         };
 
         await storageService.loadProject(projectId, projectStorageConfig, () => { });
         expect(storageService.state.projectPhase).toBe('attached');
         expect(storageService.state.activeProjectId).toBe(projectId);
+        expect(storageService.state.addonStates).toEqual({ HistoryAddon: { recording: 'recording' } });
 
         (storageService as any)._service = {
             loadProject: jest.fn(async () => {

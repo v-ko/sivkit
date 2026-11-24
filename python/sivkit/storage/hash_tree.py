@@ -314,7 +314,9 @@ def build_hash_tree(store: Store) -> HashTree:
 
 def update_hash_tree(tree: HashTree, store: Store, delta: Delta) -> None:
     """Incrementally update a HashTree after a Delta has been applied to the Store."""
-    for change in delta.changes():
+    # Key order in a delta carries no meaning, but a moved node needs its new parent in the tree.
+    creates_first = sorted(delta.changes(), key=lambda change: not change.is_create())
+    for change in creates_first:
         change_type = change.type()
         entity = store.find_one(id=change.entity_id)
 
@@ -339,15 +341,15 @@ def update_hash_tree(tree: HashTree, store: Store, delta: Delta) -> None:
 
             # Handle reparenting: if parent_id changed, move the node
             if node.parent_id != entity.parent_id:
-                old_parent = tree.nodes.get(node.parent_id)
-                if old_parent is not None:
-                    old_parent.remove_child(node)
                 new_parent = tree.nodes.get(entity.parent_id)
                 if new_parent is None:
                     raise ValueError(
                         f"New parent {entity.parent_id!r} not found for "
                         f"reparented entity {change.entity_id}"
                     )
+                old_parent = tree.nodes.get(node.parent_id)
+                if old_parent is not None:
+                    old_parent.remove_child(node)
                 node.parent_id = entity.parent_id
                 new_parent.add_child(node)
 
