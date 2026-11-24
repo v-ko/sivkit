@@ -4,24 +4,35 @@ import { InMemoryFileStoreAdapter } from "../file-store/InMemoryFileStoreAdapter
 import { CacheFileStoreAdapter } from "../file-store/CacheFileStoreAdapter";
 import { RestApiFileStoreAdapter } from "../file-store/RestApiFileStoreAdapter";
 import { getLogger } from "../../logging";
-import { RestApiAuthConfig } from "../rest-api/Auth";
+import { buildRestApiAuthHeaders, RestApiAuthConfig } from "../rest-api/Auth";
 import type { StorageService } from "./StorageService";
-import type { DomainStoreAdapter, DomainStoreConfig } from "../domain-store-adapter/DomainStoreAdapter";
-import { RestApiDomainStoreAdapter } from "../domain-store-adapter/RestApiDomainStoreAdapter";
+import { AsyncStore } from "../domain-store/AsyncStore";
+import { DEFAULT_INDEX_CONFIGS_LIST, InMemoryStore } from "../domain-store/InMemoryStore";
+import { RestSyncedStore } from "../sync/RestSyncedStore";
 import { loadFromDict } from "../../model/Entity";
-import { Delta, DeltaData } from "../../model/Delta";
+import { Delta } from "../../model/Delta";
 import { Change } from "../../model/Change";
 import type { CommitData } from "../version-control/Commit";
 import { IndexedDBVcsAdapter } from "../repository/IndexedDBVcsAdapter";
 
 let log = getLogger('ProjectStorageManager');
 
-export type { DomainStoreAdapter } from "../domain-store-adapter/DomainStoreAdapter";
-export type { DomainStoreConfig } from "../domain-store-adapter/DomainStoreAdapter";
+export type RemoteStoreNames = "RestApi";
+
+export interface RemoteStoreArgs {
+    projectId: string;
+    baseUrl: string;
+    auth: RestApiAuthConfig;
+}
+
+export interface RemoteStoreConfig {
+    name: RemoteStoreNames;
+    args: RemoteStoreArgs;
+}
 
 /**
  * Extension point for app-specific storage concerns (e.g. desktop bridge
- * lifecycle, FS-change polling, reference enrichment).
+ * lifecycle, reference enrichment, full change history).
  *
  * Addons are created by factories registered on StorageService and
  * attached to the PSM before loadProject runs.
@@ -29,12 +40,18 @@ export type { DomainStoreConfig } from "../domain-store-adapter/DomainStoreAdapt
 export interface StorageAddon {
     /** Called early, before adapter queries / VCS hydration. Use for bridge setup. */
     onProjectLoading?(): Promise<void>;
-    /** Called after VCS is open and headStore is populated. Use for poll loop start. */
+    /** Called after VCS is open and headStore is populated. */
     onProjectLoaded(): Promise<void>;
     /** Called in reverse registration order. Dependencies must be registered first. */
     onProjectUnloading(): Promise<void>;
     /** Called in the commit lock after each local commit, before the squash. Errors are logged. */
     onCommitted?(commit: CommitData): void;
+    /**
+     * Called when an external remote delta arrives via `remoteStore`, before it
+     * is committed to `onDeviceRepo`. Returns any derived delta to push back to
+     * the remote (e.g. reference link updates), or null.
+     */
+    onRemoteDelta?(delta: Delta, headStore: AsyncStore): Promise<Delta | null> | Delta | null;
     /** Handles `StorageService.sendToAddon` messages. */
     onMessage?(message: unknown): unknown;
 }
@@ -44,7 +61,7 @@ export interface ProjectStorageConfig {
     deviceBranchName: string;
     onDeviceVcsAdapter: VcsAdapterConfig;  // IndexedDB, RestApi, Cloud (for thin clients), InMemory for testing
     onDeviceFileStore: FileStoreConfig;  // CacheAPI, RestApi, Cloud (for thin clients), InMemory for testing
-    domainStore?: DomainStoreConfig;  // External domain store config (e.g. desktop backend filesystem bridge)
+    remoteStore?: RemoteStoreConfig;  // Authoritative external remote store (e.g. desktop backend filesystem bridge)
 }
 
 export interface FileStoreConfig {
@@ -109,14 +126,24 @@ export async function eraseProjectLocalStorage(config: ProjectStorageConfig): Pr
 }
 
 
-function initDomainStoreAdapter(config: DomainStoreConfig): DomainStoreAdapter {
+function initRemoteStore(
+    config: RemoteStoreConfig,
+    onStreamError?: (message: string) => void,
+): RestSyncedStore {
     switch (config.name) {
         case "RestApi": {
             const { projectId, baseUrl, auth } = config.args;
-            return new RestApiDomainStoreAdapter(projectId, baseUrl, auth);
+            const endpoint = `${baseUrl.replace(/\/+$/, '')}/desktop/projects/${encodeURIComponent(projectId)}`;
+            const remote = new RestSyncedStore({
+                endpoint,
+                headers: () => buildRestApiAuthHeaders(auth),
+                onStreamError,
+            });
+            remote.setStore(new InMemoryStore(DEFAULT_INDEX_CONFIGS_LIST));
+            return remote;
         }
         default:
-            throw new Error(`Unknown domain store adapter type: ${config.name}`);
+            throw new Error(`Unknown remote store type: ${config.name}`);
     }
 }
 
@@ -146,7 +173,7 @@ export class ProjectStorageManager {
     _onDeviceRepo: Repository | null = null;
     private _localFileStore: FileStoreAdapter | null = null;
     private _parentStorageService: StorageService | null = null;
-    private _domainStoreAdapter: DomainStoreAdapter | null = null;
+    private _remoteStore: RestSyncedStore | null = null;
     private _addons: Map<string, StorageAddon> = new Map();
     private _projectUri: string | undefined = undefined;
     /** Set under the service's commit lock before addon teardown begins. */
@@ -161,8 +188,11 @@ export class ProjectStorageManager {
             throw new Error("Device branch name and on-device repo local branch name must match")
         }
 
-        if (this._config.domainStore) {
-            this._domainStoreAdapter = initDomainStoreAdapter(this._config.domainStore);
+        if (this._config.remoteStore) {
+            this._remoteStore = initRemoteStore(
+                this._config.remoteStore,
+                (msg) => this._parentStorageService?.reportError(msg),
+            );
         }
     }
     get onDeviceRepo() {
@@ -211,15 +241,15 @@ export class ProjectStorageManager {
         return addon.onMessage(message);
     }
 
-    get domainStoreAdapter(): DomainStoreAdapter | null {
-        return this._domainStoreAdapter;
+    get remoteStore(): RestSyncedStore | null {
+        return this._remoteStore;
     }
 
     // ---- Project lifecycle ----
 
     async loadProject(projectUri?: string) {
         this._projectUri = projectUri;
-        const ds = this._domainStoreAdapter;
+        const rs = this._remoteStore;
 
         // 1. Early addon hook (e.g. bridge setup)
         for (const addon of this._addons.values()) {
@@ -228,23 +258,34 @@ export class ProjectStorageManager {
             }
         }
 
-        // 2. Open VCS (with domain store entities if available)
+        // 2. Open VCS (with remote store entities if available)
         let headStoreData;
-        if (ds) {
-            const entityDicts = await ds.find();
+        if (rs) {
+            const entityDicts = await rs.fetchEntities();
             headStoreData = entityDicts.map(d => loadFromDict(d));
-            log.info(`Fetched ${headStoreData.length} entities from domain store`);
+            log.info(`Fetched ${headStoreData.length} entities from remote store`);
         }
 
         try {
-            this._onDeviceRepo = await Repository.open(this.config.onDeviceVcsAdapter, true, headStoreData)
+            if (rs) rs.store.clear();
+            this._onDeviceRepo = await Repository.open(
+                this.config.onDeviceVcsAdapter,
+                true,
+                headStoreData,
+                rs ?? undefined,
+            );
         } catch (e) {
             if (e instanceof MissingBranchError && headStoreData) {
-                log.info(`VCS store empty, creating repository from ${headStoreData.length} domain store entities`);
-                this._onDeviceRepo = await Repository.create(this.config.onDeviceVcsAdapter, true);
+                log.info(`VCS store empty, creating repository from ${headStoreData.length} remote store entities`);
+                if (rs) rs.store.clear();
+                this._onDeviceRepo = await Repository.create(
+                    this.config.onDeviceVcsAdapter,
+                    true,
+                    rs ?? undefined,
+                );
                 if (headStoreData.length > 0) {
                     const initialDelta = Delta.fromChanges(headStoreData.map(e => Change.create(e)));
-                    await this._onDeviceRepo.commit(initialDelta, 'Initial commit from domain store');
+                    await this._onDeviceRepo.commit(initialDelta, 'Initial commit from remote store', { origin: 'remote' });
                 }
             } else if (e instanceof CorruptVcsStoreError) {
                 // Version history is physically damaged and cannot be recovered in
@@ -252,11 +293,16 @@ export class ProjectStorageManager {
                 log.error('VCS store corrupt; discarding and rebuilding local version history', e);
                 const adapter = await getVcsAdapter(this.config.onDeviceVcsAdapter);
                 await adapter.eraseStorage();
-                this._onDeviceRepo = await Repository.create(this.config.onDeviceVcsAdapter, true);
+                if (rs) rs.store.clear();
+                this._onDeviceRepo = await Repository.create(
+                    this.config.onDeviceVcsAdapter,
+                    true,
+                    rs ?? undefined,
+                );
                 if (headStoreData && headStoreData.length > 0) {
-                    // HEAD survives outside the VCS (domain store): rebuild is lossless.
+                    // HEAD survives outside the VCS (remote store): rebuild is lossless.
                     const initialDelta = Delta.fromChanges(headStoreData.map(e => Change.create(e)));
-                    await this._onDeviceRepo.commit(initialDelta, 'Rebuild after VCS corruption');
+                    await this._onDeviceRepo.commit(initialDelta, 'Rebuild after VCS corruption', { origin: 'remote' });
                     this._parentStorageService?.reportError(
                         'The local version history was damaged (likely due to an unclean shutdown) and has been rebuilt from the current project data. No data was lost, but commit history is gone.'
                     );
@@ -281,8 +327,8 @@ export class ProjectStorageManager {
             }
         }
 
-        // 3. If domain store exists: verify hash integrity
-        if (ds) {
+        // 3. If remote store exists: verify hash integrity
+        if (rs) {
             const commitGraph = await this._onDeviceRepo.getCommitGraph();
             const headCommit = commitGraph.headCommit(this.config.deviceBranchName);
             if (headCommit) {
@@ -294,17 +340,21 @@ export class ProjectStorageManager {
                     const adapter = await getVcsAdapter(this.config.onDeviceVcsAdapter);
                     await adapter.eraseStorage();
 
-                    this._onDeviceRepo = await Repository.create(this.config.onDeviceVcsAdapter, true);
+                    rs.store.clear();
+                    this._onDeviceRepo = await Repository.create(
+                        this.config.onDeviceVcsAdapter,
+                        true,
+                        rs,
+                    );
                     if (headStoreData!.length > 0) {
                         const initialDelta = Delta.fromChanges(headStoreData!.map(e => Change.create(e)));
-                        await this._onDeviceRepo.commit(initialDelta, 'Re-seed after integrity failure');
+                        await this._onDeviceRepo.commit(initialDelta, 'Re-seed after integrity failure', { origin: 'remote' });
                     }
                     this._parentStorageService?.reportError(
                         'VCS integrity check failed. The version history was discarded and recreated from the current data. No data was lost, but commit history is gone.'
                     );
                 }
             }
-
         }
 
         this._localFileStore = await initFileStore(this.config.onDeviceFileStore)
@@ -313,10 +363,37 @@ export class ProjectStorageManager {
         for (const addon of this._addons.values()) {
             await addon.onProjectLoaded();
         }
+
+        // Start remote change stream after addons are loaded
+        if (rs) {
+            rs.setOnRemoteDelta(async (delta) => {
+                await this._parentStorageService?.handleRemoteDelta(this.config.projectId, delta);
+            });
+            rs.startStream();
+        }
+    }
+
+    /** Collect derived changes from addons for an incoming remote delta (called under commit lock). */
+    async collectDerivedRemoteDelta(delta: Delta): Promise<Delta> {
+        const derivedChanges: Change[] = [];
+        for (const [name, addon] of this._addons) {
+            if (!addon.onRemoteDelta) continue;
+            try {
+                const derived = await addon.onRemoteDelta(delta, this.onDeviceRepo.headStore);
+                if (derived && !derived.isEmpty()) {
+                    for (const c of derived.changes()) {
+                        derivedChanges.push(c);
+                    }
+                }
+            } catch (e) {
+                log.error(`Addon ${name} failed in onRemoteDelta`, e);
+            }
+        }
+        return Delta.fromChanges(derivedChanges);
     }
 
     async createProject(): Promise<void> {
-        if (this._domainStoreAdapter) {
+        if (this._remoteStore) {
             throw new Error("Desktop project creation is not implemented yet. Folder selection and project initialization still need to be added.");
         }
         this._onDeviceRepo = await Repository.create(this.config.onDeviceVcsAdapter, true);
@@ -325,6 +402,9 @@ export class ProjectStorageManager {
 
     async unloadProject(): Promise<void> {
         log.info('Closing project storage manager')
+        if (this._remoteStore) {
+            this._remoteStore.dispose();
+        }
         for (const [name, addon] of [...this._addons].reverse()) {
             try {
                 await addon.onProjectUnloading();
@@ -347,14 +427,6 @@ export class ProjectStorageManager {
 
     async shutdown() {
         await this.unloadProject();
-    }
-
-    // ---- Domain store sync ----
-
-    /** Push a user-initiated delta to the domain store (filesystem). */
-    async syncDeltaToDomainStore(deltaData: DeltaData): Promise<void> {
-        if (!this._domainStoreAdapter) return;
-        await this._domainStoreAdapter.applyDelta(deltaData);
     }
 
     async eraseLocalStorage() {

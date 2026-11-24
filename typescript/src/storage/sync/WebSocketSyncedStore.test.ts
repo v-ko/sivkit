@@ -61,8 +61,7 @@ describe("WebSocketSyncedStore over dataChannelTransport", () => {
             if (origin !== "remote") pushedDelta = delta;
         });
         recvStore.insertOne(new DummyPage({ id: "r1", parent_id: "", name: "from phone" }));
-        const acked = await receiver.pushDelta(pushedDelta!);
-        expect(acked).toBe(pushedDelta);
+        await receiver.pushDelta(pushedDelta!);
         expect((authStore.findOne({ id: "r1" }) as DummyPage)?.name).toBe("from phone");
 
         // Closing authority notifies receiver's onDisconnected.

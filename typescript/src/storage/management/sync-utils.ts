@@ -173,7 +173,7 @@ export async function autoMergeForSync(repo: Repository, localBranchName: string
             let refreshedCommits: Commit[] = []
             for (let localCommit of commitsAhead) {
                 let commit = await repo.commit(localCommit.delta, localCommit.message)
-                refreshedCommits.push(commit)
+                if (commit) refreshedCommits.push(commit)
             }
             commitGraph.setBranch(localBranchName, refreshedCommits.at(-1)!.id)
             let localReaddUpdate: RepoUpdateData = {

@@ -31,14 +31,14 @@ describe("Repository base functionality", () => {
         const delta = Delta.fromChanges([Change.create(page), Change.create(note)]);
         const commit = await repo.commit(delta, 'Initial commit');
 
-        expect([...repo.headStore.find()]).toEqual([page, note]);
-        expect(commit.snapshotHash).toEqual(repo.hashTree.rootHash());
-        expect(commit.snapshotHash).not.toEqual(initialHash);
+        expect(await repo.headStore.find()).toEqual([page, note]);
+        expect(commit!.snapshotHash).toEqual(repo.hashTree.rootHash());
+        expect(commit!.snapshotHash).not.toEqual(initialHash);
 
         const reverseCommit = await repo.commit(delta.reversed(), 'Reverse commit');
-        expect([...repo.headStore.find()]).toEqual([]);
-        expect(reverseCommit.snapshotHash).toEqual(repo.hashTree.rootHash());
-        expect(reverseCommit.snapshotHash).toEqual(initialHash);
+        expect(await repo.headStore.find()).toEqual([]);
+        expect(reverseCommit!.snapshotHash).toEqual(repo.hashTree.rootHash());
+        expect(reverseCommit!.snapshotHash).toEqual(initialHash);
     });
 
     test("Pull same branch", async () => {
@@ -60,7 +60,7 @@ describe("Repository base functionality", () => {
 
             await repo2.pull(repo);
             expect(repo2.hashTree.rootHash()).toEqual(repo.hashTree.rootHash());
-            expect(repo2.headStore.data()).toEqual(sourceStore.data());
+            expect(await repo2.headStore.data()).toEqual(sourceStore.data());
 
             // Generate the change outside the async repo's read-only head store.
             const change = sourceStore.insertOne(
@@ -70,8 +70,8 @@ describe("Repository base functionality", () => {
 
             await repo.pull(repo2);
             expect(repo.hashTree.rootHash()).toEqual(repo2.hashTree.rootHash());
-            expect(repo.headStore.data()).toEqual(sourceStore.data());
-            expect(repo2.headStore.data()).toEqual(sourceStore.data());
+            expect(await repo.headStore.data()).toEqual(sourceStore.data());
+            expect(await repo2.headStore.data()).toEqual(sourceStore.data());
         } finally {
             repo2.close();
         }
@@ -106,7 +106,7 @@ describe("Repository base functionality", () => {
         let delta2 = Delta.fromChanges(changes2)
 
         let commit = await repo.commit(delta2, 'Remove page1 and entity1')
-        expect([...repo.headStore.find()]).toEqual([
+        expect(await repo.headStore.find()).toEqual([
             new DummyPage({ id: 'page2', parent_id: '', name: 'Page 2' }),
             new DummyNote({ id: 'entity2', parent_id: 'page2', testProp: 'entity2' }),
         ]);
@@ -115,7 +115,7 @@ describe("Repository base functionality", () => {
         let hashTree = await buildHashTree(repo.headStore)
         let rootHash = hashTree.rootHash()
 
-        expect(rootHash).toEqual(commit.snapshotHash)
+        expect(rootHash).toEqual(commit!.snapshotHash)
     });
 
     test("Commit with skipConflictingChanges applies a stale update on the current base", async () => {
@@ -136,12 +136,12 @@ describe("Repository base functionality", () => {
         const commit = await repo.commit(staleDelta, 'Stale local update', {
             skipConflictingChanges: true,
         });
-        const appliedDelta = commit.delta;
+        const appliedDelta = commit!.delta;
 
         expect(appliedDelta.isEmpty()).toBe(false);
-        expect(commit.deltaData).toEqual(appliedDelta.data);
+        expect(commit!.deltaData).toEqual(appliedDelta.data);
         expect((appliedDelta.change('page1')?.reverseComponent as { name?: string } | undefined)?.name).toBe('Remote Page');
-        expect((repo.headStore.findOne({ id: 'page1' }) as DummyPage | undefined)?.name).toBe('Local Page');
+        expect((await repo.headStore.findOne({ id: 'page1' }) as DummyPage | undefined)?.name).toBe('Local Page');
     });
 
 });

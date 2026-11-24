@@ -10,6 +10,8 @@ import { clearChannels } from "sivkit/registries/Channel";
 import { InMemoryStore } from "../domain-store/InMemoryStore";
 import { buildHashTree } from "../version-control/HashTree";
 import { dumpToDict } from "../../model/Entity";
+import { RestSyncedStore } from "../sync/RestSyncedStore";
+import { SyncRejectedError } from "../sync/SyncedStore";
 
 // Polyfill navigator.locks for Node test environment (FIFO, non-reentrant)
 {
@@ -232,7 +234,7 @@ describe("StorageService base functionality", () => {
 
         expect(update.upsertedCommits).toEqual([result.commit]);
         expect(update.commitGraph.branches).toEqual([
-            { name: 'dev1', head_commit_id: result.commit.id },
+            { name: 'dev1', head_commit_id: result.commit!.id },
         ]);
     });
 
@@ -375,8 +377,10 @@ describe("StorageService base functionality", () => {
         const report = jest.spyOn(service, 'reportError');
         await service.createProject(projectId, projectStorageConfig);
         await service.loadProject(projectId, projectStorageConfig);
-        const write = jest.spyOn(manager, 'syncDeltaToDomainStore').mockImplementation(async () => {
+        const origApply = manager.onDeviceRepo.headStore.applyDelta.bind(manager.onDeviceRepo.headStore);
+        const write = jest.spyOn(manager.onDeviceRepo.headStore, 'applyDelta').mockImplementation(async (...args) => {
             writing.resolve(); await finishWrite.promise;
+            return origApply(...args);
         });
 
         // Finish the accepted commit; refuse the one queued after final unload.
@@ -528,7 +532,7 @@ describe("StorageService base functionality", () => {
         const note1 = new DummyNote({ id: createId(), parent_id: page.id, testProp: "N1" });
         const delta1 = Delta.fromChanges([Change.create(note1)]);
         const { result: c1, update: beforeSquash } = await commitAndObserve(storageService, projectId, onUpdate, delta1, "c1");
-        expect(beforeSquash.commitGraph.commits.map(c => c.id)).toEqual([c0.commit.id, c1.commit.id]);
+        expect(beforeSquash.commitGraph.commits.map(c => c.id)).toEqual([c0.commit!.id, c1.commit!.id]);
 
         // A recent commit triggers squash; c1 retains the old prefix's net delta.
         now += 3 * day;
@@ -536,13 +540,13 @@ describe("StorageService base functionality", () => {
         const delta2 = Delta.fromChanges([Change.create(note2)]);
         const { result: c2, update } = await commitAndObserve(storageService, projectId, onUpdate, delta2, "c2");
         expect(new Map(update.commitGraph.commits.map(c => [c.id, c.parent_id]))).toEqual(new Map([
-            [c1.commit.id, ''], [c2.commit.id, c1.commit.id],
+            [c1.commit!.id, ''], [c2.commit!.id, c1.commit!.id],
         ]));
-        expect(update.commitGraph.branches).toEqual([{ name: 'dev1', head_commit_id: c2.commit.id }]);
+        expect(update.commitGraph.branches).toEqual([{ name: 'dev1', head_commit_id: c2.commit!.id }]);
 
-        const commits = await storageService.getCommits(projectId, [c1.commit.id, c2.commit.id]);
+        const commits = await storageService.getCommits(projectId, [c1.commit!.id, c2.commit!.id]);
         expect(commits[0].delta_data).toEqual({ ...delta0.data, ...delta1.data });
-        expect(commits[0].snapshot_hash).toBe(c1.commit.snapshot_hash);
+        expect(commits[0].snapshot_hash).toBe(c1.commit!.snapshot_hash);
         expect(commits[1]).toEqual(c2.commit);
         expect(update.upsertedCommits).toEqual(expect.arrayContaining(commits));
 
@@ -553,7 +557,109 @@ describe("StorageService base functionality", () => {
         expect(replayed.data()).toEqual({
             entities: [dumpToDict(page), dumpToDict(note1), dumpToDict(note2)],
         });
-        expect((await buildHashTree(replayed)).rootHash()).toBe(c2.commit.snapshot_hash);
+        expect((await buildHashTree(replayed)).rootHash()).toBe(c2.commit!.snapshot_hash);
+    });
+
+    test("remoteStore push-before-commit, conflict filter, and onRemoteDelta echo suppression", async () => {
+        const backendStore = new InMemoryStore();
+        const page = new DummyPage({ id: 'p1', parent_id: '', name: 'Initial' });
+        const n1 = new DummyNote({ id: 'n1', parent_id: 'p1', testProp: 'one' });
+        const n2 = new DummyNote({ id: 'n2', parent_id: 'p1', testProp: 'two' });
+        backendStore.loadData([page, n1, n2]);
+
+        const pushedDeltas: Delta[] = [];
+        const fetchMock = jest.spyOn(RestSyncedStore.prototype, 'fetchEntities')
+            .mockImplementation(async () => backendStore.data().entities);
+        const pushMock = jest.spyOn(RestSyncedStore.prototype, 'pushDelta')
+            .mockImplementation(async (delta) => {
+                pushedDeltas.push(delta);
+                backendStore.applyDelta(delta);
+            });
+        jest.spyOn(RestSyncedStore.prototype, 'startStream').mockImplementation(() => {});
+
+        const committedIds: string[] = [];
+        const addon: StorageAddonDescriptor = {
+            name: 'HistoryAndRefsSpy',
+            create: () => ({
+                onProjectLoaded: async () => {},
+                onProjectUnloading: async () => {},
+                onCommitted: (c) => { committedIds.push(c.id); },
+                onRemoteDelta: async (delta, headStore) => {
+                    // Simulate Pamet's page_ref enrichment when p1 is renamed externally.
+                    const pageChange = delta.change('p1');
+                    if (!pageChange?.isUpdate()) return null;
+                    const curN2 = await headStore.findOne({ id: 'n2' }) as DummyNote | undefined;
+                    if (!curN2) return null;
+                    const nextN2 = curN2.copy();
+                    nextN2.testProp = 'link-updated';
+                    return Delta.fromChanges([Change.update(curN2, nextN2)]);
+                },
+            }),
+        };
+
+        const remoteConfig: ProjectStorageConfig = {
+            ...projectStorageConfig,
+            remoteStore: {
+                name: 'RestApi',
+                args: { projectId, baseUrl: 'http://localhost:8000', auth: { type: 'Bearer', token: 'tok' } },
+            },
+        };
+        const service = createService([addon]);
+        await service.loadProject(projectId, remoteConfig);
+        const manager = (service as any).repoManagers[projectId] as ProjectStorageManager;
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        // Initial seed commit uses origin: 'remote' and never echoes back to pushDelta.
+        expect(pushedDeltas).toEqual([]);
+        committedIds.length = 0;
+
+        // 1. Rejected push leaves headStore, onDeviceRepo, and addons untouched.
+        const badPage = new DummyPage({ id: 'bad', parent_id: '', name: 'a:b' });
+        pushMock.mockRejectedValueOnce(new SyncRejectedError('Invalid filename', 'rejected'));
+        await expect(
+            service.commit(projectId, Delta.fromChanges([Change.create(badPage)]).data, 'bad'),
+        ).rejects.toMatchObject({ name: 'SyncRejectedError', code: 'rejected' });
+        expect(await manager.onDeviceRepo.headStore.findOne({ id: 'bad' })).toBeUndefined();
+        expect(committedIds).toEqual([]);
+
+        // 2. Concurrent conflict: delete n1, then commit stale {n1: UPDATE, n2: UPDATE}.
+        await service.commit(projectId, Delta.fromChanges([Change.delete(n1)]).data, 'delete n1');
+        pushedDeltas.length = 0;
+        const n1Edited = n1.copy();
+        n1Edited.testProp = 'stale';
+        const n2Edited = n2.copy();
+        n2Edited.testProp = 'fresh';
+        const conflictRes = await service.commit(
+            projectId,
+            Delta.fromChanges([Change.update(n1, n1Edited), Change.update(n2, n2Edited)]).data,
+            'stale batch',
+        );
+        expect(conflictRes.commit).not.toBeNull();
+        expect(Object.keys(pushedDeltas[0].data)).toEqual(['n2']);
+        expect((await manager.onDeviceRepo.headStore.findOne({ id: 'n2' }) as DummyNote).testProp).toBe('fresh');
+
+        // 3. All-conflicting delta skips pushDelta and returns commit: null.
+        pushedDeltas.length = 0;
+        const noopRes = await service.commit(
+            projectId,
+            Delta.fromChanges([Change.update(n1, n1Edited)]).data,
+            'all stale',
+        );
+        expect(noopRes.commit).toBeNull();
+        expect(pushedDeltas).toEqual([]);
+
+        // 4. Incoming remote delta via RestSyncedStore commits without echoing, and pushes derived delta.
+        pushedDeltas.length = 0;
+        const extPage = page.copy();
+        extPage.name = 'RenamedExternally';
+        backendStore.updateOne(extPage);
+        const externalDelta = Delta.fromChanges([Change.update(page, extPage)]);
+        await service.handleRemoteDelta(projectId, externalDelta);
+        expect(pushedDeltas).toHaveLength(1);
+        expect(Object.keys(pushedDeltas[0].data)).toEqual(['n2']);
+        expect((await manager.onDeviceRepo.headStore.findOne({ id: 'p1' }) as DummyPage).name).toBe('RenamedExternally');
+        expect((await manager.onDeviceRepo.headStore.findOne({ id: 'n2' }) as DummyNote).testProp).toBe('link-updated');
+
+        await service.unloadProject(projectId);
     });
 
 });

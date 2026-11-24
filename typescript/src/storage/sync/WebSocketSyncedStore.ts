@@ -65,8 +65,7 @@ export interface WebSocketSyncedStoreConfig {
 }
 
 interface PendingAck {
-    delta: Delta;
-    resolve: (delta: Delta) => void;
+    resolve: () => void;
     reject: (err: Error) => void;
     timer: ReturnType<typeof setTimeout>;
 }
@@ -176,11 +175,11 @@ export class WebSocketSyncedStore extends SyncedStore {
     /**
      * Send a local delta to the remote peer.
      *
-     * Returns a Promise that resolves with the accepted delta when ACKed,
-     * rejects with SyncRejectedError on explicit reject, or SyncUnknownError
-     * on timeout/disconnect.
+     * Returns a Promise that resolves when ACKed, rejects with
+     * SyncRejectedError on explicit reject, or SyncUnknownError on
+     * timeout/disconnect.
      */
-    pushDelta(delta: Delta): Promise<Delta> {
+    pushDelta(delta: Delta): Promise<void> {
         if (!this._transport || !this._transport.isOpen) {
             log.error('Cannot push delta: transport not connected');
             return Promise.reject(new SyncUnknownError('Transport not connected'));
@@ -193,7 +192,7 @@ export class WebSocketSyncedStore extends SyncedStore {
         this._send({ type: 'delta', seq, base_seq, delta: delta.data });
 
         // Return a promise that resolves on ACK or rejects on timeout
-        return new Promise<Delta>((resolve, reject) => {
+        return new Promise<void>((resolve, reject) => {
             const timer = setTimeout(() => {
                 if (this._pendingAcks.has(seq)) {
                     this._pendingAcks.delete(seq);
@@ -201,7 +200,7 @@ export class WebSocketSyncedStore extends SyncedStore {
                 }
             }, ACK_TIMEOUT_MS);
 
-            this._pendingAcks.set(seq, { delta, resolve, reject, timer });
+            this._pendingAcks.set(seq, { resolve, reject, timer });
         });
     }
 
@@ -241,7 +240,7 @@ export class WebSocketSyncedStore extends SyncedStore {
                 const entry = this._pendingAcks.get(msg.seq);
                 if (entry) {
                     clearTimeout(entry.timer);
-                    entry.resolve(entry.delta);
+                    entry.resolve();
                     this._pendingAcks.delete(msg.seq);
                 }
                 break;

@@ -32,8 +32,8 @@ function createLoggedStorageServiceBridge(storageService: StorageServiceInterfac
         getCommits: async (projectId, commitIds) => {
             return logWorkerOperation('getCommits', `projectId=${projectId} commitCount=${commitIds.length}`, () => storageService.getCommits(projectId, commitIds));
         },
-        commit: async (projectId, deltaData, message) => {
-            return logWorkerOperation('commit', `projectId=${projectId}`, () => storageService.commit(projectId, deltaData, message));
+        commit: async (projectId, deltaData, message, options) => {
+            return logWorkerOperation('commit', `projectId=${projectId}`, () => storageService.commit(projectId, deltaData, message, options));
         },
         sendToAddon: async (projectId, addonName, message) => {
             return logWorkerOperation('sendToAddon', `projectId=${projectId} addon=${addonName}`, () => storageService.sendToAddon(projectId, addonName, message));

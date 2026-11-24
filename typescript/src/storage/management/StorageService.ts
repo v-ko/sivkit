@@ -9,7 +9,6 @@ import { addChannel, Channel, getChannel, Subscription } from '../../registries/
 import { CommitData } from '../version-control/Commit';
 import { CommitGraphData } from '../version-control/CommitGraph';
 import { squashBranchHistory } from './sync-utils';
-import { DomainSaveError } from '../domain-store-adapter/DomainStoreAdapter';
 
 let log = getLogger('StorageService')
 
@@ -66,7 +65,7 @@ export interface StorageServiceInterface {
     removeProject: (projectId: string, projectStorageConfig: ProjectStorageConfig) => Promise<void>;
     getCommitGraph: (projectId: string) => Promise<CommitGraphData>;
     getCommits: (projectId: string, commitIds: string[]) => Promise<CommitData[]>;
-    commit: (projectId: string, deltaData: DeltaData, message: string) => Promise<CommitOperationResult>;
+    commit: (projectId: string, deltaData: DeltaData, message: string, options?: StorageCommitOptions) => Promise<CommitOperationResult>;
     sendToAddon: (projectId: string, addonName: string, message: unknown) => Promise<unknown>;
     getAddonStates: (projectId: string) => Promise<Record<string, unknown>>;
 
@@ -79,18 +78,14 @@ export interface StorageServiceInterface {
     disconnect: () => void;
 }
 
-export interface CommitOperationResult {
-    type: 'commit';
-    commit: CommitData;
-    domainSaveResult?: DomainSaveResult;
+export interface StorageCommitOptions {
+    /** Origin forwarded to headStore.applyDelta (`'remote'` suppresses echo). */
+    origin?: string;
 }
 
-/** Domain-store save outcome after a repository commit has already been accepted. */
-export interface DomainSaveResult {
-    ok: boolean;
-    message?: string;
-    /** The backend recorded this failure in its synchronized state. */
-    reported?: boolean;
+export interface CommitOperationResult {
+    type: 'commit';
+    commit: CommitData | null;
 }
 
 export interface LocalStorageUpdateMessage {
@@ -337,27 +332,79 @@ export class StorageService implements StorageServiceInterface {
         return removal;
     }
 
-    async commit(projectId: string, deltaData: DeltaData, message: string): Promise<CommitOperationResult> {
+    async commit(
+        projectId: string,
+        deltaData: DeltaData,
+        message: string,
+        options?: StorageCommitOptions,
+    ): Promise<CommitOperationResult> {
         const manager = this.repoManagers[projectId];
         return navigator.locks.request(`storage-commit-${projectId}`, async () => {
-            return this._executeCommitRequest(projectId, deltaData, message, manager);
+            return this._executeCommitRequest(projectId, deltaData, message, manager, options);
         });
     }
 
-    private async _executeCommitRequest(projectId: string, deltaData: DeltaData, message: string, admittedManager?: ProjectStorageManager): Promise<CommitOperationResult> {
-        const repoManager = this.repoManagers[projectId];
+    /**
+     * Handle an incoming remote delta (e.g. SSE from RestSyncedStore) inside a
+     * single commit-lock acquisition so addon enrichment, local commit, and any
+     * derived push cannot interleave with concurrent commits or teardown.
+     */
+    async handleRemoteDelta(projectId: string, delta: Delta): Promise<void> {
+        const manager = this.repoManagers[projectId];
+        if (!manager) return;
+        await navigator.locks.request(`storage-commit-${projectId}`, async () => {
+            const repoManager = this.repoManagers[projectId];
+            if (!repoManager || repoManager !== manager || repoManager.closing || this._loads.has(projectId)) {
+                return;
+            }
+            const derivedDelta = await repoManager.collectDerivedRemoteDelta(delta);
+            await this._commitAndBroadcast(
+                projectId,
+                repoManager,
+                delta,
+                'External remote change',
+                'remote',
+            );
+            if (!derivedDelta.isEmpty()) {
+                await this._commitAndBroadcast(
+                    projectId,
+                    repoManager,
+                    derivedDelta,
+                    'Derived remote update',
+                );
+            }
+        });
+    }
 
+    private _requireActiveManager(
+        projectId: string,
+        admittedManager?: ProjectStorageManager,
+    ): ProjectStorageManager {
+        const repoManager = this.repoManagers[projectId];
         if (!repoManager || repoManager !== admittedManager || repoManager.closing || this._loads.has(projectId)) {
             throw new ProjectStorageLifecycleError(projectId);
         }
+        return repoManager;
+    }
 
-        const delta = new Delta(deltaData);
-
-        // Commit to in-mem, skipping conflicting changes against the current head.
+    private async _commitAndBroadcast(
+        projectId: string,
+        repoManager: ProjectStorageManager,
+        delta: Delta,
+        message: string,
+        origin?: string,
+    ): Promise<CommitData | null> {
+        if (delta.isEmpty()) {
+            return null;
+        }
         const commit = await repoManager.onDeviceRepo.commit(delta, message, {
             skipConflictingChanges: true,
+            origin,
         });
-        log.info('Created commit', commit.id)
+        if (!commit) {
+            return null;
+        }
+        log.info('Created commit', commit.id);
         repoManager.notifyCommitted(commit.data());
 
         // Try squash before notifying subscribers, so the broadcast reflects latest graph
@@ -380,38 +427,38 @@ export class StorageService implements StorageServiceInterface {
         }
 
         // Notify subscribers (graph reflects any squash because we fetch after applying)
-        const commitGraph = await this.repoManagers[projectId].onDeviceRepo.getCommitGraph()
+        const commitGraph = await repoManager.onDeviceRepo.getCommitGraph();
         this.broadcastLocalUpdate({
             type: 'repoUpdate',
             projectId: projectId,
             storageServiceId: this.id,
             update: {
                 commitGraph: commitGraph.data(),
-                upsertedCommits
-            }
+                upsertedCommits,
+            },
         });
 
-        // Push committed delta to domain store (filesystem bridge).
-        // PSM's syncDeltaToDomainStore is a no-op when no domain store is configured.
-        // For commits originating from external FS changes (pulled by PSM's poll loop),
-        // this writes back the same data — the backend PFM detects no diff and it's a no-op.
-        let domainSaveResult: DomainSaveResult | undefined;
-        try {
-            await repoManager.syncDeltaToDomainStore(commit.data().delta_data);
-            if (repoManager.config.domainStore) domainSaveResult = { ok: true };
-        } catch (error) {
-            // The repository commit already exists even if its disk request fails.
-            domainSaveResult = {
-                ok: false,
-                message: error instanceof Error ? error.message : String(error),
-                reported: error instanceof DomainSaveError && error.reported,
-            };
-        }
+        return commit.data();
+    }
 
+    private async _executeCommitRequest(
+        projectId: string,
+        deltaData: DeltaData,
+        message: string,
+        admittedManager?: ProjectStorageManager,
+        options?: StorageCommitOptions,
+    ): Promise<CommitOperationResult> {
+        const repoManager = this._requireActiveManager(projectId, admittedManager);
+        const commitData = await this._commitAndBroadcast(
+            projectId,
+            repoManager,
+            new Delta(deltaData),
+            message,
+            options?.origin,
+        );
         return {
             type: 'commit',
-            commit: commit.data(),
-            domainSaveResult,
+            commit: commitData,
         };
     }
 
@@ -460,11 +507,12 @@ export class StorageService implements StorageServiceInterface {
             throw new Error("Repo not loaded");
         }
 
-        // Generate a unique path using the utility function and check against the in-memory repository
-        const uniquePath = generateUniquePathWithSuffix(path, (checkPath: string) => {
-            // Check if any entity with this path exists in the in-memory repository
-            return !!repoManager.onDeviceRepo.headStore.findOne({ path: checkPath });
-        });
+        // Generate a unique path using the utility function and check against the repository head store
+        const entities = await repoManager.onDeviceRepo.headStore.find({});
+        const existingPaths = new Set(
+            entities.map(e => (e as any).path).filter((p): p is string => typeof p === 'string'),
+        );
+        const uniquePath = generateUniquePathWithSuffix(path, (checkPath: string) => existingPaths.has(checkPath));
 
         log.info(`Adding file to project ${projectId} with unique path: ${uniquePath}`);
         const result = await repoManager.fileStore.addFile(blob, uniquePath);

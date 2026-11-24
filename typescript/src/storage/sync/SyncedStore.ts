@@ -99,7 +99,8 @@ export abstract class SyncedStore implements AsyncStore {
             return applied;
         }
         try {
-            return await this.pushDelta(applied);
+            await this.pushDelta(applied);
+            return applied;
         } catch (err) {
             this._applyLocalDelta(applied.reversed(), 'rollback', true);
             throw err;
@@ -183,6 +184,6 @@ export abstract class SyncedStore implements AsyncStore {
     // -- Sync lifecycle (subclasses) ---------------------------------------
 
     abstract initialize(): Promise<void>;
-    abstract pushDelta(delta: Delta): Promise<Delta>;
+    abstract pushDelta(delta: Delta): Promise<void>;
     abstract dispose(): void;
 }

@@ -113,7 +113,7 @@ export class RestSyncedStore extends SyncedStore {
 
     // -- Push (3-outcome acceptance contract) ------------------------------
 
-    async pushDelta(delta: Delta): Promise<Delta> {
+    async pushDelta(delta: Delta): Promise<void> {
         let response: Response;
         try {
             response = await fetch(`${this._endpoint}/changes`, {
@@ -132,8 +132,8 @@ export class RestSyncedStore extends SyncedStore {
             if (typeof payload?.seq === 'number') {
                 this._ownSeqs.add(payload.seq);
             }
-            if (payload?.accepted === true && payload?.delta && typeof payload.delta === 'object') {
-                return new Delta(payload.delta as DeltaData);
+            if (payload?.accepted === true) {
+                return;
             }
             throw new SyncUnknownError('Malformed /changes acceptance response');
         }

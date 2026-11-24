@@ -3,9 +3,11 @@ import { Commit, CommitData } from "../version-control/Commit";
 import { CommitGraph, CommitGraphData } from "../version-control/CommitGraph";
 import { VcsAdapter, InternalRepoUpdate, CorruptVcsStoreError } from "./VcsAdapter";
 import { inferRepoChangesFromGraphs, sanityCheckAndHydrateInternalRepoUpdate } from "../management/sync-utils";
+import { Change } from "../../model/Change";
 import { Delta, DeltaData, squashDeltas } from "../../model/Delta";
 import { createId } from "../../util/base";
 import { HangingSubtreesError, HashTree, buildHashTree, updateHashTree } from "../version-control/HashTree";
+import { AsyncStore, InMemoryAsyncStore } from "../domain-store/AsyncStore";
 import { InMemoryStore, DEFAULT_INDEX_CONFIGS_LIST } from "../domain-store/InMemoryStore";
 import { Entity, EntityData } from "../../model/Entity";
 import { InMemoryVcsAdapter } from "./InMemoryVcsAdapter";
@@ -62,6 +64,8 @@ export interface RepoUpdateData {
 
 export interface CommitOptions {
     skipConflictingChanges?: boolean;
+    /** Origin forwarded to headStore.applyDelta (e.g. 'remote' suppresses echo). */
+    origin?: string;
 }
 
 export async function getVcsAdapter(config: VcsAdapterConfig): Promise<VcsAdapter> {
@@ -103,7 +107,7 @@ export class Repository {
     private _isCaching: boolean;
 
     _currentBranch: string;
-    private _headStore: InMemoryStore | null = null;
+    private _headStore: AsyncStore | null = null;
     private _commitGraph: CommitGraph = new CommitGraph();
     private _commitById: Map<string, Commit> = new Map();
     private _hashTree: HashTree | null = null;
@@ -111,8 +115,9 @@ export class Repository {
     private constructor(
         storageAdapter: VcsAdapter,
         adapterConfig: VcsAdapterConfig,
-        enableCaching: boolean) {
-
+        enableCaching: boolean,
+        headStore?: AsyncStore,
+    ) {
         this._vcsAdapter = storageAdapter;
         this._isCaching = enableCaching;
         this._currentBranch = adapterConfig.args.localBranchName;
@@ -121,23 +126,32 @@ export class Repository {
         if (enableCaching) {
             log.info(`Repository constructor: caching enabled. Using VCS adapter: ${adapterConfig.name}`);
             this._commitGraph = new CommitGraph();
-            this._headStore = new InMemoryStore(DEFAULT_INDEX_CONFIGS_LIST);
+            this._headStore = headStore ?? new InMemoryAsyncStore(new InMemoryStore(DEFAULT_INDEX_CONFIGS_LIST));
         } else {
             log.info(`Repository constructor: caching disabled. Using VCS adapter: ${adapterConfig.name}`);
         }
     }
 
-    private static async init(config: VcsAdapterConfig, enableCaching: boolean): Promise<Repository> {
+    private static async init(
+        config: VcsAdapterConfig,
+        enableCaching: boolean,
+        headStore?: AsyncStore,
+    ): Promise<Repository> {
         const storageAdapter = await getVcsAdapter(config);
-        const repo = new Repository(storageAdapter, config, enableCaching);
+        const repo = new Repository(storageAdapter, config, enableCaching, headStore);
         // Always init with defualt current branch. There's no repo without
         // a head. And then we'll pull from wherever
         repo._commitGraph.createBranch(repo._currentBranch);
         return repo
     }
 
-    static async open(config: VcsAdapterConfig, enableCaching: boolean, headStoreData?: Entity<EntityData>[]): Promise<Repository> {
-        let repo = await Repository.init(config, enableCaching);
+    static async open(
+        config: VcsAdapterConfig,
+        enableCaching: boolean,
+        headStoreData?: Entity<EntityData>[],
+        headStore?: AsyncStore,
+    ): Promise<Repository> {
+        let repo = await Repository.init(config, enableCaching, headStore);
 
         log.info(`Opening repository with caching: ${enableCaching}, VCS adapter: ${config.name}`);
 
@@ -163,9 +177,10 @@ export class Repository {
             }
 
             if (headStoreData) {
-                // Populate headStore from provided entity data (e.g. domain store)
-                for (const entity of headStoreData) {
-                    repo.headStore.insertOne(entity);
+                // Populate headStore from provided entity data (e.g. remote store)
+                if (headStoreData.length > 0) {
+                    const seedDelta = Delta.fromChanges(headStoreData.map(entity => Change.create(entity)));
+                    await repo.headStore.applyDelta(seedDelta, 'remote');
                 }
                 log.info(`Populated headStore from provided data: ${headStoreData.length} entities`);
                 repo._hashTree = await buildHashTree(repo.headStore);
@@ -200,8 +215,12 @@ export class Repository {
         }
     }
 
-    static async create(config: VcsAdapterConfig, enableCaching: boolean): Promise<Repository> {
-        const repo = await Repository.init(config, enableCaching);
+    static async create(
+        config: VcsAdapterConfig,
+        enableCaching: boolean,
+        headStore?: AsyncStore,
+    ): Promise<Repository> {
+        const repo = await Repository.init(config, enableCaching, headStore);
 
         try {
             // The constructor creates the cached branch; persist it in the adapter.
@@ -225,7 +244,7 @@ export class Repository {
         }
     }
 
-    get headStore(): InMemoryStore {
+    get headStore(): AsyncStore {
         if (!this._headStore) {
             throw new Error("Head store is not available. Caching might be disabled.");
         }
@@ -262,7 +281,7 @@ export class Repository {
         return this._vcsAdapter.getCommits(ids);
     }
 
-    async commit(delta: Delta, message: string, options: CommitOptions = {}): Promise<Commit> {
+    async commit(delta: Delta, message: string, options: CommitOptions = {}): Promise<Commit | null> {
         if (!this._currentBranch) {
             throw new Error("Current branch is not set");
         }
@@ -274,14 +293,21 @@ export class Repository {
         }
 
         log.info('Committing', delta, message)
-        // Apply to the head store
-        const appliedDelta = this.headStore.applyDelta(delta, undefined, options.skipConflictingChanges === true);
+        // Apply to the head store (gates on remote push when headStore is a SyncedStore)
+        const appliedDelta = await this.headStore.applyDelta(
+            delta,
+            options.origin,
+            options.skipConflictingChanges === true,
+        );
+        if (appliedDelta.isEmpty()) {
+            return null;
+        }
 
         // Get snapshotHash
         try {
             await updateHashTree(this.hashTree, this.headStore, appliedDelta)
         } catch (e) {
-            this.headStore.applyDelta(appliedDelta.reversed()); // Restore the store state, commit is unsuccessful
+            await this.headStore.applyDelta(appliedDelta.reversed(), 'remote', true); // Restore the store state, commit is unsuccessful
             if (e instanceof HangingSubtreesError) {
                 throw Error('Error updating hashtree. You\'re probably trying to commit objects to the store who\'s parents are not present in it. Error: ' + e)
             }
@@ -395,7 +421,7 @@ export class Repository {
 
         let repoUpdate = sanityCheckAndHydrateInternalRepoUpdate(repoUpdateSlim, upsertedCommits);
 
-        await this._applyInternalUpdateToCache(repoUpdate, remoteGraph);
+        await this._applyInternalUpdateToCache(repoUpdate, remoteGraph, 'remote');
     }
 
     async applyRepoUpdate(updateInfo: RepoUpdateData): Promise<void> {
@@ -411,7 +437,7 @@ export class Repository {
         await this._vcsAdapter.applyUpdate(repoUpdate);
 
         if (this._isCaching) {
-            await this._applyInternalUpdateToCache(repoUpdate, remoteGraph);
+            await this._applyInternalUpdateToCache(repoUpdate, remoteGraph, 'remote');
         }
     }
 
@@ -460,7 +486,7 @@ export class Repository {
         let commitsToRevertFull = await this.getCommits(commitsToRevert.map(c => c.id));
         const reversedDeltas = commitsToRevertFull.map(c => new Delta(c.deltaData as DeltaData).reversed().data);
         const squashedDelta = squashDeltas(reversedDeltas);
-        this.headStore.applyDelta(squashedDelta);
+        await this.headStore.applyDelta(squashedDelta);
 
 
         // Remove from commit graph and local commits
@@ -492,7 +518,11 @@ export class Repository {
         await this._vcsAdapter.applyUpdate(update);
     }
 
-    async _applyInternalUpdateToCache(repoChanges: InternalRepoUpdate, remoteGraph: CommitGraph): Promise<void> {
+    async _applyInternalUpdateToCache(
+        repoChanges: InternalRepoUpdate,
+        remoteGraph: CommitGraph,
+        origin?: string,
+    ): Promise<void> {
         // If caching, apply the now-persisted changes to the in-memory cache
         const cacheGraph = this._commitGraph!;
 
@@ -561,7 +591,7 @@ export class Repository {
 
             // Apply to head store
             let squashedDelta = squashDeltas(deltas)
-            this.headStore.applyDelta(squashedDelta)
+            await this.headStore.applyDelta(squashedDelta, origin)
 
             // Update the hash tree
             await updateHashTree(this.hashTree, this.headStore, squashedDelta)

@@ -1,5 +1,6 @@
 import { ChangeType } from "../../model/Change";
 import { Store } from "../domain-store/BaseStore";
+import { AsyncStore } from "../domain-store/AsyncStore";
 import { dumpToDict } from '../../model/Entity';
 import { cryptoModule } from "../../util/base";
 import { getLogger } from "../../logging";
@@ -361,12 +362,12 @@ async function hash(data: string, dataForConcat: string[] = []): Promise<string>
     return hashHex;
 }
 
-export async function buildHashTree(store: Store): Promise<HashTree> {
+export async function buildHashTree(store: Store | AsyncStore): Promise<HashTree> {
     let t0 = performance.now();
     let tree: HashTree = new HashTree();
 
     // Collect all entities, partition into roots and children
-    let allEntities = Array.from(store.find({}));
+    let allEntities = Array.from(await store.find({}));
     let rootEntities = allEntities.filter(e => e.parentId === '');
     let childEntities = allEntities.filter(e => e.parentId !== '');
 
@@ -408,7 +409,7 @@ export async function buildHashTree(store: Store): Promise<HashTree> {
     return tree
 }
 
-export async function updateHashTree(tree: HashTree, store: Store, delta: Delta) {
+export async function updateHashTree(tree: HashTree, store: Store | AsyncStore, delta: Delta) {
     // Key order in a delta carries no meaning, but a moved node needs its new parent in the tree.
     const changes = [...delta.changes()];
     const createsFirst = [
@@ -417,7 +418,7 @@ export async function updateHashTree(tree: HashTree, store: Store, delta: Delta)
     ];
     for (let change of createsFirst) {
         let changeType = change.type();
-        let entity = store.findOne({ id: change.entityId });
+        let entity = await store.findOne({ id: change.entityId });
 
         if (changeType === ChangeType.DELETE) {
             let node = tree.nodes[change.entityId];

@@ -53,10 +53,10 @@ describe("ProjectStorageManager base functionality", () => {
         await projectStorageManager.shutdown();
         projectStorageManager = new ProjectStorageManager(projectStorageConfig);
         await projectStorageManager.loadProject();
-        expect(projectStorageManager.onDeviceRepo.headStore.findOne({ id: 'p1' })).toEqual(page);
-        expect(projectStorageManager.onDeviceRepo.hashTree.rootHash()).toBe(commit.snapshotHash);
+        expect(await projectStorageManager.onDeviceRepo.headStore.findOne({ id: 'p1' })).toEqual(page);
+        expect(projectStorageManager.onDeviceRepo.hashTree.rootHash()).toBe(commit!.snapshotHash);
         const graph = await projectStorageManager.onDeviceRepo.getCommitGraph();
-        expect(graph.branchCommits('dev1').map(c => c.id)).toEqual([commit.id]);
+        expect(graph.branchCommits('dev1').map(c => c.id)).toEqual([commit!.id]);
     });
 
     test("Erase local storage", async () => {
@@ -78,7 +78,7 @@ describe("ProjectStorageManager base functionality", () => {
         await expect(projectStorageManager.loadProject()).rejects.toThrow(/Branch.*not found/);
         expect(close).toHaveBeenCalledTimes(1);
         await projectStorageManager.createProject();
-        expect([...projectStorageManager.onDeviceRepo.headStore.find()]).toEqual([]);
+        expect(await projectStorageManager.onDeviceRepo.headStore.find()).toEqual([]);
     });
 
     test("Erase local storage before initialization", async () => {

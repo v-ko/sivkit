@@ -13,13 +13,12 @@ import { RestSyncedStore } from "./RestSyncedStore";
 
 class TestSyncedStore extends SyncedStore {
     pushed: Delta[] = [];
-    onPush: ((delta: Delta) => Promise<Delta>) | null = null;
+    onPush: ((delta: Delta) => Promise<void>) | null = null;
 
     async initialize() {}
-    async pushDelta(delta: Delta): Promise<Delta> {
+    async pushDelta(delta: Delta): Promise<void> {
         this.pushed.push(delta);
-        if (this.onPush) return this.onPush(delta);
-        return delta;
+        if (this.onPush) await this.onPush(delta);
     }
     dispose() {}
     receive(delta: Delta) { this.applyRemoteDelta(delta); }
@@ -119,14 +118,13 @@ describe("SyncedStore & AsyncStore", () => {
         try {
             const delta = createPageDelta('p1', 'A');
 
-            // 200 OK sends X-Sivkit-Schema-Version and returns accepted Delta.
+            // 200 OK sends X-Sivkit-Schema-Version and resolves.
             fetchMock.mockResolvedValueOnce({
                 ok: true,
                 status: 200,
                 json: async () => ({ accepted: true, delta: delta.data }),
             });
-            const accepted = await rest.pushDelta(delta);
-            expect(accepted.data).toEqual(delta.data);
+            await expect(rest.pushDelta(delta)).resolves.toBeUndefined();
             expect(fetchMock.mock.calls[0][1].headers[SCHEMA_VERSION_HEADER]).toBe(String(getSchemaVersion()));
 
             // 426 -> SchemaVersionMismatchError on both /changes and /entities.

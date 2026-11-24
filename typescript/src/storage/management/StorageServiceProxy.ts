@@ -14,6 +14,7 @@ import {
     getStorageUpdatesChannel,
     LOCAL_STORAGE_UPDATE_CHANNEL,
     CommitOperationResult,
+    StorageCommitOptions,
     StorageAddonDescriptor,
 } from './StorageService';
 import { registerStorageComlinkErrorHandler } from './comlink-errors';
@@ -260,8 +261,13 @@ export class StorageServiceProxy {
         return this.service.removeProject(projectId, config);
     }
 
-    async commit(projectId: string, deltaData: DeltaData, message: string): Promise<CommitOperationResult> {
-        return this.service.commit(projectId, deltaData, message);
+    async commit(
+        projectId: string,
+        deltaData: DeltaData,
+        message: string,
+        options?: StorageCommitOptions,
+    ): Promise<CommitOperationResult> {
+        return this.service.commit(projectId, deltaData, message, options);
     }
 
     async sendToAddon(projectId: string, addonName: string, message: unknown): Promise<unknown> {
