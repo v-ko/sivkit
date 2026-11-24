@@ -51,9 +51,11 @@ class StarletteSyncEndpoint:
     def sync_service(self) -> WebSocketSyncService:
         return self._sync
 
-    async def serve(self, websocket: WebSocket) -> None:
+    async def serve(
+        self, websocket: WebSocket, *, subprotocol: str | None = None
+    ) -> None:
         """Accept, adapt, run. Catches WebSocketDisconnect."""
-        await websocket.accept()
+        await websocket.accept(subprotocol=subprotocol)
         # Accept before closing so the client receives the close code.
         if self._sync.running:
             await websocket.close(

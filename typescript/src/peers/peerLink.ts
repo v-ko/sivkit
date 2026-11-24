@@ -107,6 +107,11 @@ export class PeerLink {
       // A replaced connection reports nothing.
       if (connection === this.connection) this.onStateChange(connection.connectionState);
     };
+    connection.oniceconnectionstatechange = () => {
+      if (connection === this.connection) {
+        this.events.log(`ice ${connection.iceConnectionState}`);
+      }
+    };
     connection.ontrack = ({ track }) => {
       if (connection === this.connection) this.events.onTrack?.(track);
     };
@@ -143,16 +148,28 @@ export class PeerLink {
     await gatheringComplete(connection);
     if (connection !== this.connection || !connection.localDescription) return;
     const { type, sdp } = connection.localDescription;
+    const types = Array.from(new Set(Array.from(sdp.matchAll(/ typ (\w+)/g), (m) => m[1])));
     this.events.send({ type: type as Signal["type"], sdp, call });
-    this.events.log(`sent ${type}`);
+    this.events.log(`sent ${type} (${types.join(",") || "no candidates"})`);
   }
 }
+
+// Cap ICE gathering so one unreachable STUN/TURN server cannot stall offer/answer for 30+ seconds.
+const GATHERING_TIMEOUT_MS = 4000;
 
 function gatheringComplete(connection: RTCPeerConnection): Promise<void> {
   return new Promise((resolve) => {
     if (connection.iceGatheringState === "complete") return resolve();
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(finish, GATHERING_TIMEOUT_MS);
     connection.addEventListener("icegatheringstatechange", () => {
-      if (connection.iceGatheringState === "complete") resolve();
+      if (connection.iceGatheringState === "complete") finish();
     });
   });
 }
