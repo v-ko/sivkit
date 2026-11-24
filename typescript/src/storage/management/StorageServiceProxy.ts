@@ -16,6 +16,7 @@ import {
     CommitOperationResult,
     StorageAddonDescriptor,
 } from './StorageService';
+import { registerStorageComlinkErrorHandler } from './comlink-errors';
 
 let log = getLogger('StorageServiceProxy');
 
@@ -180,6 +181,7 @@ export class StorageServiceProxy {
 
     async setupInSharedWorker(worker: SharedWorker) {
         log.info('Setting up storage service via SharedWorker');
+        registerStorageComlinkErrorHandler();
         this._setState({ connectionPhase: 'connecting' });
 
         this._sharedWorker = worker;

@@ -2,6 +2,7 @@ import * as Comlink from 'comlink';
 import { getLogger } from '../../logging';
 import { StorageServiceInterface } from './StorageService';
 import { createId } from '../../util/base';
+import { registerStorageComlinkErrorHandler } from './comlink-errors';
 
 const log = getLogger('shared-worker-utils');
 
@@ -73,6 +74,7 @@ async function logWorkerOperation<T>(operationName: string, detail: string, work
 }
 
 export function setupSharedWorker(storageService: StorageServiceInterface) {
+    registerStorageComlinkErrorHandler();
     const loggedStorageService = createLoggedStorageServiceBridge(storageService);
 
     self.addEventListener('connect', (event: MessageEvent) => {

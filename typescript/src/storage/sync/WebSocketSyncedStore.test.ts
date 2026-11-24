@@ -1,7 +1,7 @@
 import { Delta } from "../../model/Delta";
 import { InMemoryStore } from "../domain-store/InMemoryStore";
 import { DummyPage, indexConfigs } from "../test-utils";
-import { dataChannelTransport, WebSocketSyncService } from "./WebSocketSyncService";
+import { dataChannelTransport, WebSocketSyncedStore } from "./WebSocketSyncedStore";
 
 // Minimal in-memory pair of open RTCDataChannel-like objects.
 function fakeDataChannelPair() {
@@ -29,7 +29,7 @@ function fakeDataChannelPair() {
     return [a as unknown as RTCDataChannel, b as unknown as RTCDataChannel] as const;
 }
 
-describe("WebSocketSyncService over dataChannelTransport", () => {
+describe("WebSocketSyncedStore over dataChannelTransport", () => {
     it("hydrates and syncs deltas bidirectionally on an already-open data channel", async () => {
         const [authCh, recvCh] = fakeDataChannelPair();
         const authStore = new InMemoryStore(indexConfigs);
@@ -37,11 +37,11 @@ describe("WebSocketSyncService over dataChannelTransport", () => {
         authStore.insertOne(new DummyPage({ id: "a1", parent_id: "", name: "from authority" }));
 
         let recvDisconnected = false;
-        const authority = new WebSocketSyncService({
+        const authority = new WebSocketSyncedStore({
             role: "authority",
             transport: dataChannelTransport(authCh),
         });
-        const receiver = new WebSocketSyncService({
+        const receiver = new WebSocketSyncedStore({
             role: "receiver",
             transport: dataChannelTransport(recvCh),
             onDisconnected: () => {
@@ -61,7 +61,8 @@ describe("WebSocketSyncService over dataChannelTransport", () => {
             if (origin !== "remote") pushedDelta = delta;
         });
         recvStore.insertOne(new DummyPage({ id: "r1", parent_id: "", name: "from phone" }));
-        await receiver.pushDelta(pushedDelta!);
+        const acked = await receiver.pushDelta(pushedDelta!);
+        expect(acked).toBe(pushedDelta);
         expect((authStore.findOne({ id: "r1" }) as DummyPage)?.name).toBe("from phone");
 
         // Closing authority notifies receiver's onDisconnected.

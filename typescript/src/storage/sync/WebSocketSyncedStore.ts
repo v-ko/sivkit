@@ -1,5 +1,5 @@
 /**
- * Bidirectional WebSocket store sync.
+ * Bidirectional WebSocket synced store.
  *
  * A single class that operates as either **authority** (owns the canonical
  * state, sends `full_state` on connect) or **receiver** (expects `full_state`
@@ -11,15 +11,12 @@
  * delta is invisible to consumers wired via `store.addOnChangesCallback`. Only
  * real user-action deltas trigger the callbacks.
  *
- * An optional `onFullStateReceived` callback (no arguments) is invoked
- * after the full-state has been loaded into the store, for consumers
- * that need to react to the initial snapshot (e.g. seeding a repository).
- *
  * Wire protocol (JSON messages):
  *
- *     {"type": "full_state", "seq": <number>, "entities": [...]}
- *     {"type": "delta",      "seq": <number>, "delta": {DeltaData}}
+ *     {"type": "full_state", "seq": <number>, "schema_version": <number>, "entities": [...]}
+ *     {"type": "delta",      "seq": <number>, "base_seq": <number>, "delta": {DeltaData}}
  *     {"type": "ack",        "seq": <number>}
+ *     {"type": "reject",     "seq": <number>, "server_seq": <number>}
  */
 
 import { getLogger } from "../../logging";
@@ -30,17 +27,17 @@ import {
     SchemaMismatchPolicy,
     SchemaVersionMismatchError,
 } from "../repository/VcsAdapter";
-import { StoreSyncServiceBase } from "./StoreSyncServiceBase";
+import { SyncRejectedError, SyncUnknownError, SyncedStore } from "./SyncedStore";
 import { SyncTransport, webSocketTransport } from "./SyncTransport";
 
 export { dataChannelTransport, webSocketTransport } from "./SyncTransport";
 export type { SyncTransport } from "./SyncTransport";
 
-const log = getLogger('WebSocketSyncService');
+const log = getLogger('WebSocketSyncedStore');
 
 const ACK_TIMEOUT_MS = 5000;
 
-export type WebSocketSyncServiceRole = 'authority' | 'receiver';
+export type WebSocketSyncedStoreRole = 'authority' | 'receiver';
 
 /** Close code the authority sends when it already serves another client. */
 export const SESSION_ACTIVE_CLOSE_CODE = 4409;
@@ -53,9 +50,9 @@ export class WebSocketClosedError extends Error {
     }
 }
 
-export interface WebSocketSyncServiceConfig {
+export interface WebSocketSyncedStoreConfig {
     /** 'authority' sends full_state on connect; 'receiver' expects it. */
-    role: WebSocketSyncServiceRole;
+    role: WebSocketSyncedStoreRole;
     /** WebSocket URL, e.g. "ws://localhost:8000/config/store/ws" */
     url?: string;
     /** Optional sub-protocols to pass to the WebSocket constructor. */
@@ -68,7 +65,8 @@ export interface WebSocketSyncServiceConfig {
 }
 
 interface PendingAck {
-    resolve: () => void;
+    delta: Delta;
+    resolve: (delta: Delta) => void;
     reject: (err: Error) => void;
     timer: ReturnType<typeof setTimeout>;
 }
@@ -79,10 +77,10 @@ type WsSyncMessage =
     | { type: 'ack'; seq: number }
     | { type: 'reject'; seq: number; server_seq: number };
 
-export class WebSocketSyncService extends StoreSyncServiceBase {
+export class WebSocketSyncedStore extends SyncedStore {
     private _transport: SyncTransport | null = null;
     private _configuredTransport: SyncTransport | undefined;
-    private _role: WebSocketSyncServiceRole;
+    private _role: WebSocketSyncedStoreRole;
     private _url: string | undefined;
     private _protocols: string[] | undefined;
     private _onSchemaMismatch: SchemaMismatchPolicy;
@@ -90,7 +88,7 @@ export class WebSocketSyncService extends StoreSyncServiceBase {
     private _seq: number = 0;
     private _pendingAcks: Map<number, PendingAck> = new Map();
 
-    constructor(config: WebSocketSyncServiceConfig) {
+    constructor(config: WebSocketSyncedStoreConfig) {
         super();
         if (!config.url && !config.transport) {
             throw new Error('Provide either url or transport');
@@ -178,13 +176,14 @@ export class WebSocketSyncService extends StoreSyncServiceBase {
     /**
      * Send a local delta to the remote peer.
      *
-     * Returns a Promise that resolves when the remote peer ACKs.
-     * Callers may ignore the promise for fire-and-forget semantics.
+     * Returns a Promise that resolves with the accepted delta when ACKed,
+     * rejects with SyncRejectedError on explicit reject, or SyncUnknownError
+     * on timeout/disconnect.
      */
-    pushDelta(delta: Delta): Promise<void> {
+    pushDelta(delta: Delta): Promise<Delta> {
         if (!this._transport || !this._transport.isOpen) {
             log.error('Cannot push delta: transport not connected');
-            return Promise.reject(new Error('Transport not connected'));
+            return Promise.reject(new SyncUnknownError('Transport not connected'));
         }
 
         const base_seq = this._seq;
@@ -194,15 +193,15 @@ export class WebSocketSyncService extends StoreSyncServiceBase {
         this._send({ type: 'delta', seq, base_seq, delta: delta.data });
 
         // Return a promise that resolves on ACK or rejects on timeout
-        return new Promise<void>((resolve, reject) => {
+        return new Promise<Delta>((resolve, reject) => {
             const timer = setTimeout(() => {
                 if (this._pendingAcks.has(seq)) {
                     this._pendingAcks.delete(seq);
-                    reject(new Error(`ACK timeout for seq ${seq}`));
+                    reject(new SyncUnknownError(`ACK timeout for seq ${seq}`));
                 }
             }, ACK_TIMEOUT_MS);
 
-            this._pendingAcks.set(seq, { resolve, reject, timer });
+            this._pendingAcks.set(seq, { delta, resolve, reject, timer });
         });
     }
 
@@ -217,7 +216,7 @@ export class WebSocketSyncService extends StoreSyncServiceBase {
     private _rejectPendingAcks(reason: string): void {
         for (const [, entry] of this._pendingAcks) {
             clearTimeout(entry.timer);
-            entry.reject(new Error(reason));
+            entry.reject(new SyncUnknownError(reason));
         }
         this._pendingAcks.clear();
     }
@@ -242,7 +241,7 @@ export class WebSocketSyncService extends StoreSyncServiceBase {
                 const entry = this._pendingAcks.get(msg.seq);
                 if (entry) {
                     clearTimeout(entry.timer);
-                    entry.resolve();
+                    entry.resolve(entry.delta);
                     this._pendingAcks.delete(msg.seq);
                 }
                 break;
@@ -253,8 +252,9 @@ export class WebSocketSyncService extends StoreSyncServiceBase {
                 const rejEntry = this._pendingAcks.get(msg.seq);
                 if (rejEntry) {
                     clearTimeout(rejEntry.timer);
-                    rejEntry.reject(new Error(
-                        `Delta rejected: stale base_seq (server_seq=${msg.server_seq})`
+                    rejEntry.reject(new SyncRejectedError(
+                        `Delta rejected: stale base_seq (server_seq=${msg.server_seq})`,
+                        'rejected',
                     ));
                     this._pendingAcks.delete(msg.seq);
                 }
@@ -302,7 +302,6 @@ export class WebSocketSyncService extends StoreSyncServiceBase {
         const entities = (msg.entities ?? []).map(
             (d: SerializedEntityData) => loadFromDict(d)
         );
-        this.store.clear();
-        this.store.loadData(entities, 'remote');
+        this.applyRemoteSnapshot(entities);
     }
 }
