@@ -31,6 +31,10 @@ import {
     SchemaVersionMismatchError,
 } from "../repository/VcsAdapter";
 import { StoreSyncServiceBase } from "./StoreSyncServiceBase";
+import { SyncTransport, webSocketTransport } from "./SyncTransport";
+
+export { dataChannelTransport, webSocketTransport } from "./SyncTransport";
+export type { SyncTransport } from "./SyncTransport";
 
 const log = getLogger('WebSocketSyncService');
 
@@ -53,9 +57,11 @@ export interface WebSocketSyncServiceConfig {
     /** 'authority' sends full_state on connect; 'receiver' expects it. */
     role: WebSocketSyncServiceRole;
     /** WebSocket URL, e.g. "ws://localhost:8000/config/store/ws" */
-    url: string;
+    url?: string;
     /** Optional sub-protocols to pass to the WebSocket constructor. */
     protocols?: string[];
+    /** Pre-created transport (e.g. from `dataChannelTransport`). */
+    transport?: SyncTransport;
     /** How to handle a remote peer with a different schema version (defaults to 'reject'). */
     onSchemaMismatch?: SchemaMismatchPolicy;
     onDisconnected?: () => void;
@@ -74,9 +80,10 @@ type WsSyncMessage =
     | { type: 'reject'; seq: number; server_seq: number };
 
 export class WebSocketSyncService extends StoreSyncServiceBase {
-    private _ws: WebSocket | null = null;
+    private _transport: SyncTransport | null = null;
+    private _configuredTransport: SyncTransport | undefined;
     private _role: WebSocketSyncServiceRole;
-    private _url: string;
+    private _url: string | undefined;
     private _protocols: string[] | undefined;
     private _onSchemaMismatch: SchemaMismatchPolicy;
     private _onDisconnected: (() => void) | undefined;
@@ -85,15 +92,19 @@ export class WebSocketSyncService extends StoreSyncServiceBase {
 
     constructor(config: WebSocketSyncServiceConfig) {
         super();
+        if (!config.url && !config.transport) {
+            throw new Error('Provide either url or transport');
+        }
         this._role = config.role;
         this._url = config.url;
         this._protocols = config.protocols;
+        this._configuredTransport = config.transport;
         this._onSchemaMismatch = config.onSchemaMismatch ?? 'reject';
         this._onDisconnected = config.onDisconnected;
     }
 
     /**
-     * Open the WebSocket and complete the handshake.
+     * Open the transport and complete the handshake.
      *
      * - Authority: sends `full_state` immediately after open.
      * - Receiver: waits for the `full_state` message.
@@ -103,21 +114,22 @@ export class WebSocketSyncService extends StoreSyncServiceBase {
      */
     async initialize(): Promise<void> {
         return new Promise<void>((resolve, reject) => {
-            const ws = new WebSocket(this._url, this._protocols);
-            this._ws = ws;
+            const transport =
+                this._configuredTransport ?? webSocketTransport(this._url!, this._protocols);
+            this._transport = transport;
             let handshakeComplete = false;
 
-            ws.onopen = () => {
+            transport.onOpen = () => {
                 if (this._role === 'authority') {
                     this._sendFullState();
                     handshakeComplete = true;
                     resolve();
                 }
-                // Receiver: resolve is deferred to onmessage (full_state)
+                // Receiver: resolve is deferred to onMessage (full_state)
             };
 
-            ws.onmessage = (event) => {
-                const msg = JSON.parse(event.data) as WsSyncMessage;
+            transport.onMessage = (data) => {
+                const msg = JSON.parse(data) as WsSyncMessage;
 
                 // Complete receiver handshake on first full_state
                 if (!handshakeComplete && this._role === 'receiver') {
@@ -125,16 +137,16 @@ export class WebSocketSyncService extends StoreSyncServiceBase {
                         reject(new Error(
                             `Expected full_state, got ${msg.type}`
                         ));
-                        ws.close();
+                        transport.close();
                         return;
                     }
                     try {
                         this._handleFullState(msg);
                     } catch (err) {
                         if (err instanceof SchemaVersionMismatchError) {
-                            ws.close(SCHEMA_VERSION_MISMATCH_WS_CLOSE_CODE, err.message);
+                            transport.close(SCHEMA_VERSION_MISMATCH_WS_CLOSE_CODE, err.message);
                         } else {
-                            ws.close();
+                            transport.close();
                         }
                         reject(err);
                         return;
@@ -147,15 +159,15 @@ export class WebSocketSyncService extends StoreSyncServiceBase {
                 this._handleMessage(msg);
             };
 
-            ws.onerror = () => {
+            transport.onError = () => {
                 if (!handshakeComplete) {
-                    reject(new Error('WebSocket connection failed'));
+                    reject(new Error('Sync transport connection failed'));
                 }
             };
 
-            ws.onclose = (event) => {
+            transport.onClose = (code, reason) => {
                 if (!handshakeComplete) {
-                    reject(new WebSocketClosedError(event.code, event.reason));
+                    reject(new WebSocketClosedError(code, reason));
                 }
                 this._rejectPendingAcks('Connection closed');
                 this._onDisconnected?.();
@@ -170,9 +182,9 @@ export class WebSocketSyncService extends StoreSyncServiceBase {
      * Callers may ignore the promise for fire-and-forget semantics.
      */
     pushDelta(delta: Delta): Promise<void> {
-        if (!this._ws || this._ws.readyState !== WebSocket.OPEN) {
-            log.error('Cannot push delta: WebSocket not connected');
-            return Promise.reject(new Error('WebSocket not connected'));
+        if (!this._transport || !this._transport.isOpen) {
+            log.error('Cannot push delta: transport not connected');
+            return Promise.reject(new Error('Transport not connected'));
         }
 
         const base_seq = this._seq;
@@ -195,9 +207,9 @@ export class WebSocketSyncService extends StoreSyncServiceBase {
     }
 
     dispose(): void {
-        if (this._ws) {
-            this._ws.close();
-            this._ws = null;
+        if (this._transport) {
+            this._transport.close();
+            this._transport = null;
         }
         this._rejectPendingAcks('Disposed');
     }
@@ -257,8 +269,8 @@ export class WebSocketSyncService extends StoreSyncServiceBase {
     // -- Helpers -----------------------------------------------------------
 
     private _send(msg: WsSyncMessage): void {
-        if (this._ws && this._ws.readyState === WebSocket.OPEN) {
-            this._ws.send(JSON.stringify(msg));
+        if (this._transport && this._transport.isOpen) {
+            this._transport.send(JSON.stringify(msg));
         }
     }
 

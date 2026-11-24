@@ -22,6 +22,30 @@ export type SignalingEvents = {
 
 const firstRetryDelay = 1000;
 const maxRetryDelay = 30_000;
+const EXTDISCO_NS = "urn:xmpp:extdisco:2";
+const ICE_TYPES = new Set(["stun", "stuns", "turn", "turns"]);
+
+// Parses a XEP-0215 <iq type='result'> or <services> element into RTCIceServer entries.
+export function parseExternalServices(root: Element): RTCIceServer[] {
+  const servers: RTCIceServer[] = [];
+  for (const el of Array.from(root.getElementsByTagName("service"))) {
+    const type = el.getAttribute("type")?.toLowerCase();
+    const rawHost = el.getAttribute("host");
+    if (!type || !ICE_TYPES.has(type) || !rawHost) continue;
+    const host = rawHost.includes(":") && !rawHost.startsWith("[") ? `[${rawHost}]` : rawHost;
+    const port = el.getAttribute("port");
+    const transport = el.getAttribute("transport")?.toLowerCase();
+    // Per RFC 7064/7065, ?transport= is valid only on turn:/turns: URIs; browsers reject it on stun:.
+    const query = transport && (type === "turn" || type === "turns") ? `?transport=${transport}` : "";
+    const server: RTCIceServer = { urls: `${type}:${host}${port ? `:${port}` : ""}${query}` };
+    const username = el.getAttribute("username");
+    const password = el.getAttribute("password");
+    if (username) server.username = username;
+    if (password) server.credential = password;
+    servers.push(server);
+  }
+  return servers;
+}
 
 const statusNames = new Map<number, string>(
   Object.entries(Strophe.Status).map(([name, value]) => [value, name]),
@@ -90,6 +114,42 @@ export class XmppSignaling {
         },
         (error) => reject(new Error(error ? "the server refused the new password" : "no answer from the server")),
         10_000,
+      );
+    });
+  }
+
+  // XEP-0215: asks the XMPP server for STUN/TURN servers and short-lived credentials.
+  // Returns an empty list if offline, unsupported, or timed out so LAN calls still work.
+  discoverIceServers(): Promise<RTCIceServer[]> {
+    if (!this.connection.authenticated) return Promise.resolve([]);
+    const domain = this.account.account.split("@")[1];
+    if (!domain) return Promise.resolve([]);
+    const request = $iq({ type: "get", to: domain }).c("services", { xmlns: EXTDISCO_NS });
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (servers: RTCIceServer[]) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(servers);
+      };
+      // Guard with a real timer: Strophe's connection.reset() clears timedHandlers without calling errback.
+      const timer = setTimeout(() => {
+        this.events.log("XEP-0215 ICE discovery timed out");
+        finish([]);
+      }, 5_000);
+      this.connection.sendIQ(
+        request,
+        (result) => {
+          const servers = parseExternalServices(result);
+          this.events.log(`discovered ${servers.length} ICE server(s)`);
+          finish(servers);
+        },
+        (error) => {
+          this.events.log(error ? "XEP-0215 ICE discovery unsupported" : "XEP-0215 ICE discovery timed out");
+          finish([]);
+        },
+        5_000,
       );
     });
   }

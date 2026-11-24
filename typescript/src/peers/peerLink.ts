@@ -1,7 +1,5 @@
 // One WebRTC connection to one paired device.
 
-// STUN and TURN servers are chosen later, with hosting.
-const iceServers: RTCIceServer[] = [];
 // The answer echoes the offer's call ID, so an answer to an older offer is ignored.
 export type Signal = { type: "offer" | "answer"; sdp: string; call: string };
 export type LinkStatus = "connecting" | "connected" | "reconnecting" | "offline";
@@ -11,20 +9,25 @@ export type PeerLinkEvents = {
   log: (line: string) => void;
   onStatus?: (status: LinkStatus) => void;
   onTrack?: (track: MediaStreamTrack) => void;
+  onDataChannel?: (channel: RTCDataChannel) => void;
+  // Optional STUN/TURN servers (e.g. from XEP-0215); queried before each new peer connection.
+  getIceServers?: () => RTCIceServer[] | Promise<RTCIceServer[]>;
 };
 
 // A disconnected connection often recovers alone, for example after a short Wi-Fi drop.
 const recoveryWait = 5000;
 
-// The calling side offers its tracks and the other side answers. Each side sends its description
-// only after ICE gathering is complete, so one message per side is enough. When the connection is
-// lost, the calling side calls again.
+// The calling side offers its tracks and named data channels, and the other side answers. Each
+// side sends its description only after ICE gathering is complete, so one message per side is
+// enough. When the connection is lost, the calling side calls again.
 export class PeerLink {
   private readonly events: PeerLinkEvents;
   private connection: RTCPeerConnection | null = null;
   private currentCall = "";
+  private generation = 0;
   // Set on the calling side, for the next call.
   private tracks: MediaStreamTrack[] | null = null;
+  private channels: string[] = [];
   private retryTimer?: ReturnType<typeof setTimeout>;
 
   constructor(events: PeerLinkEvents) {
@@ -35,12 +38,21 @@ export class PeerLink {
     return this.connection?.connectionState === "connected";
   }
 
-  // Replaces the current connection with a new call that sends these tracks.
-  async call(tracks: MediaStreamTrack[]): Promise<void> {
+  // Replaces the current connection with a new call that sends these tracks and data channels.
+  async call(tracks: MediaStreamTrack[], channels: string[] = []): Promise<void> {
+    const gen = ++this.generation;
+    this.detachConnection();
     const call = crypto.randomUUID();
-    const connection = this.newConnection(call);
+    const iceServers = await this.resolveIceServers();
+    if (gen !== this.generation) return;
+    const connection = this.newConnection(call, iceServers);
     this.tracks = tracks;
+    this.channels = channels;
     for (const track of tracks) connection.addTransceiver(track, { direction: "sendonly" });
+    for (const label of channels) {
+      const channel = connection.createDataChannel(label);
+      this.events.onDataChannel?.(channel);
+    }
     await connection.setLocalDescription();
     await this.sendDescription(connection, call);
   }
@@ -48,8 +60,11 @@ export class PeerLink {
   async receive(signal: Signal): Promise<void> {
     this.events.log(`received ${signal.type}`);
     if (signal.type === "offer") {
-      const connection = this.newConnection(signal.call);
-      this.tracks = null;
+      const gen = ++this.generation;
+      this.detachConnection();
+      const iceServers = await this.resolveIceServers();
+      if (gen !== this.generation) return;
+      const connection = this.newConnection(signal.call, iceServers);
       await connection.setRemoteDescription(signal);
       await connection.setLocalDescription();
       await this.sendDescription(connection, signal.call);
@@ -61,14 +76,30 @@ export class PeerLink {
   }
 
   close(): void {
-    clearTimeout(this.retryTimer);
-    this.tracks = null;
-    this.connection?.close();
-    this.connection = null;
+    this.generation++;
+    this.detachConnection();
     this.events.onStatus?.("offline");
   }
 
-  private newConnection(call: string): RTCPeerConnection {
+  private detachConnection(): void {
+    clearTimeout(this.retryTimer);
+    this.tracks = null;
+    this.channels = [];
+    this.connection?.close();
+    this.connection = null;
+  }
+
+  private async resolveIceServers(): Promise<RTCIceServer[]> {
+    if (!this.events.getIceServers) return [];
+    try {
+      return await this.events.getIceServers();
+    } catch (error) {
+      this.events.log(`ICE server lookup failed: ${error}`);
+      return [];
+    }
+  }
+
+  private newConnection(call: string, iceServers: RTCIceServer[]): RTCPeerConnection {
     clearTimeout(this.retryTimer);
     this.connection?.close();
     const connection = new RTCPeerConnection({ iceServers });
@@ -76,7 +107,12 @@ export class PeerLink {
       // A replaced connection reports nothing.
       if (connection === this.connection) this.onStateChange(connection.connectionState);
     };
-    connection.ontrack = ({ track }) => this.events.onTrack?.(track);
+    connection.ontrack = ({ track }) => {
+      if (connection === this.connection) this.events.onTrack?.(track);
+    };
+    connection.ondatachannel = ({ channel }) => {
+      if (connection === this.connection) this.events.onDataChannel?.(channel);
+    };
     this.connection = connection;
     this.currentCall = call;
     this.events.onStatus?.("connecting");
@@ -84,28 +120,29 @@ export class PeerLink {
   }
 
   private onStateChange(state: RTCPeerConnectionState): void {
-    const { events, tracks } = this;
+    const { events, tracks, channels } = this;
     clearTimeout(this.retryTimer);
     if (state === "connected") {
       events.onStatus?.("connected");
     } else if (state === "disconnected") {
       events.onStatus?.("reconnecting");
-      if (tracks) this.retryTimer = setTimeout(() => this.callAgain(tracks), recoveryWait);
+      if (tracks) this.retryTimer = setTimeout(() => this.callAgain(tracks, channels), recoveryWait);
     } else if (state === "failed") {
       // The answering side waits for a new offer.
       events.onStatus?.(tracks ? "reconnecting" : "offline");
-      if (tracks) this.callAgain(tracks);
+      if (tracks) this.callAgain(tracks, channels);
     }
   }
 
-  private callAgain(tracks: MediaStreamTrack[]): void {
+  private callAgain(tracks: MediaStreamTrack[], channels: string[]): void {
     this.events.log("calling again");
-    this.call(tracks).catch((error) => this.events.log(`error: ${error}`));
+    this.call(tracks, channels).catch((error) => this.events.log(`error: ${error}`));
   }
 
   private async sendDescription(connection: RTCPeerConnection, call: string): Promise<void> {
     await gatheringComplete(connection);
-    const { type, sdp } = connection.localDescription!;
+    if (connection !== this.connection || !connection.localDescription) return;
+    const { type, sdp } = connection.localDescription;
     this.events.send({ type: type as Signal["type"], sdp, call });
     this.events.log(`sent ${type}`);
   }
