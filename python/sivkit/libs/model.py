@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import copy
 import json
 import logging
-from typing import Type, TypeVar, dataclass_transform
+from typing import Any, Type, TypeVar, dataclass_transform
 
 import attrs
 
@@ -140,6 +141,64 @@ def load_from_dict(entity_dict: dict):
 
     init_kwargs = {k: entity_dict[k] for k in expected_fields}
     return cls(**init_kwargs)
+
+
+class UnknownFieldBuffer:
+    """Adapter-boundary buffer that preserves unrecognized top-level entity keys.
+
+    Keeps the core `Entity` model and `load_from_dict` / `dump_to_dict` strict
+    while allowing integration boundaries (filesystems, config files, future
+    mixed-version sync) to round-trip unknown fields without losing them.
+    """
+
+    def __init__(self) -> None:
+        self._fields: dict[str, dict[str, Any]] = {}
+
+    def load(self, entity_dict: dict[str, Any]) -> Entity:
+        """Load an entity, buffering any unrecognized top-level keys by entity id."""
+        if "type_name" not in entity_dict:
+            raise ValueError("Entity dict is missing required field 'type_name'")
+        type_name = entity_dict["type_name"]
+        cls = get_entity_class_by_name(type_name)
+        expected_fields = {a.name for a in attrs.fields(cls) if a.repr}
+        known = {
+            k: v
+            for k, v in entity_dict.items()
+            if k == "type_name" or k in expected_fields
+        }
+        unknown = {
+            k: v
+            for k, v in entity_dict.items()
+            if k != "type_name" and k not in expected_fields
+        }
+        entity = load_from_dict(known)
+        if unknown:
+            self._fields[entity.id] = copy.deepcopy(unknown)
+        else:
+            self._fields.pop(entity.id, None)
+        return entity
+
+    def dump(self, entity: Entity) -> dict[str, Any]:
+        """Dump an entity and re-attach any buffered unknown keys (known keys win)."""
+        dumped = dump_to_dict(entity)
+        extra = self._fields.get(entity.id)
+        if not extra:
+            return dumped
+        return {**copy.deepcopy(extra), **dumped}
+
+    def get(self, entity_id: str) -> dict[str, Any]:
+        extra = self._fields.get(entity_id)
+        return copy.deepcopy(extra) if extra else {}
+
+    def merge_from(self, other: UnknownFieldBuffer) -> None:
+        for entity_id, fields in other._fields.items():
+            self._fields[entity_id] = copy.deepcopy(fields)
+
+    def drop(self, entity_id: str) -> None:
+        self._fields.pop(entity_id, None)
+
+    def clear(self) -> None:
+        self._fields.clear()
 
 
 @entity_type

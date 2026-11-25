@@ -1,9 +1,24 @@
 # Changelog
 
-## 0.13.0 - Unreleased
+## 0.15.0 - 2026-11-25
+
+- Breaking (ts): Added `AsyncStore` / `InMemoryAsyncStore` and replaced `StoreSyncServiceBase`, `RestSyncService`, and `WebSocketSyncService` with `SyncedStore`, `RestSyncedStore`, and `WebSocketSyncedStore` (`SyncRejectedError`, `SyncUnknownError`, `registerStorageComlinkErrorHandler`).
+- Breaking (ts): Wired `HashTree`, `Repository`, `ProjectStorageManager`, and `StorageService` to `AsyncStore` / `RestSyncedStore`, retiring `DomainStoreAdapter` and `RestApiDomainStoreAdapter`. Added `StorageAddon.onRemoteDelta` and `{ origin }` on `StorageService.commit`.
+- (ts) Added `SyncTransport` (`webSocketTransport`, `dataChannelTransport`) for running sync over WebRTC data channels, plus XEP-0215 ICE discovery in `XmppSignaling`.
+
+## 0.14.0 - 2026-11-24
+
+- Breaking: Strict entity data model and schema versioning (`docs/adr/103`). (py) `load_from_dict` validates exact top-level keys without mutating input or filling defaults; (ts) `@entityType` rejects optional/`undefined` top-level `EntityData` fields at compile time.
+- Added `get_schema_version`/`set_schema_version` (`getSchemaVersion`/`setSchemaVersion`), persisted `schema_version` in SQLite/IndexedDB `VcsAdapter`s, and mandatory sync handshakes (`SchemaVersionMismatchError`, WS close `4426`, HTTP `426`).
+- (ts) Added `HistoryIntegrity` (`replayHistory`, `healHistory`, `buildFixUpdate`, `historyChain`, `stateDelta`).
+- (ts) `StorageService`: added `publishAddonState` / `getAddonStates` (`AddonStateMessage`).
+
+## 0.13.0 - 2026-11-21
 
 - (py) Added `sivkit.storage.fs`: name checks (`names`), file operations (`ops`) and async `apply` (`changes`); see `docs/adr/102`. (ts) Added `checkPortableName`, `checkPortablePath`, `canonicalKey`.
 - (py) `BlobStore` refuses empty paths and symlinks below its root. (ts) `toUriFriendlyFileName` appends `_` to Windows reserved names.
+- (ts) Added `sivkit/peers`: `DeviceIdentity` (`seal`/`unseal`), `PairingCode` / pairing handshake, `TrustStore`, `XmppSignaling`, and WebRTC `PeerLink`.
+- (py/ts) `Store.apply_delta` / `applyDelta` is now atomic: rolls back applied changes if a change or callback throws.
 
 ## 0.12.1 - 2026-10-09
 
