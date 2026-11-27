@@ -178,7 +178,9 @@ export abstract class Store {
             for (const change of delta.changes()) {
                 try {
                     const appliedChange = this._applyChangeCore(change);
-                    appliedDelta.addChange(appliedChange);
+                    if (!appliedChange.isEmpty()) {
+                        appliedDelta.addChange(appliedChange);
+                    }
                 } catch (error) {
                     if (!skipIrrationalOperations || !(error instanceof IrrationalStorageOperation)) {
                         throw error;

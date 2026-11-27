@@ -44,7 +44,7 @@ export interface ProjectData {
     created: string;
 }
 
-export type RepoUpdateNotifiedSignature = (update: RepoUpdateData) => void;
+export type RepoUpdateNotifiedSignature = (update: RepoUpdateData, requestId?: string) => void;
 
 export function deriveProjectUri(projectId: string, adapterName: string): string {
     const encoded = encodeURIComponent(projectId);
@@ -81,6 +81,8 @@ export interface StorageServiceInterface {
 export interface StorageCommitOptions {
     /** Origin forwarded to headStore.applyDelta (`'remote'` suppresses echo). */
     origin?: string;
+    /** Ephemeral correlation ID echoed on the BroadcastChannel repoUpdate envelope. */
+    requestId?: string;
 }
 
 export interface CommitOperationResult {
@@ -93,6 +95,7 @@ export interface LocalStorageUpdateMessage {
     projectId: string;
     storageServiceId: string;
     update: RepoUpdateData;
+    requestId?: string;
 }
 
 export interface ServiceErrorMessage {
@@ -393,6 +396,7 @@ export class StorageService implements StorageServiceInterface {
         delta: Delta,
         message: string,
         origin?: string,
+        requestId?: string,
     ): Promise<CommitData | null> {
         if (delta.isEmpty()) {
             return null;
@@ -436,6 +440,7 @@ export class StorageService implements StorageServiceInterface {
                 commitGraph: commitGraph.data(),
                 upsertedCommits,
             },
+            ...(requestId !== undefined ? { requestId } : {}),
         });
 
         return commit.data();
@@ -455,6 +460,7 @@ export class StorageService implements StorageServiceInterface {
             new Delta(deltaData),
             message,
             options?.origin,
+            options?.requestId,
         );
         return {
             type: 'commit',

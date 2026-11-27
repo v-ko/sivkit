@@ -463,6 +463,8 @@ export async function updateHashTree(tree: HashTree, store: Store | AsyncStore, 
             const data = getEntityDataString(entity);
             let hashString = await hash(data);
             tree.createNode(change.entityId, entity.parentId, hashString);
+        } else if (changeType === ChangeType.EMPTY) {
+            continue; // No-op change, skip
         } else {
             throw Error("Unexpected change type");
         }

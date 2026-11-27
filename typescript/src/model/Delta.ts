@@ -99,6 +99,9 @@ export class Delta {
 
     /** Adds a change to this delta (consumed — caller should not reuse it). */
     addChange(change: Change) {
+        if (change.isEmpty()) {
+            return;
+        }
         if (this._data[change.entityId] !== undefined) {
             this.mergeChangeWithPriority(change);
         } else {

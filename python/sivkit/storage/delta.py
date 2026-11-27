@@ -124,6 +124,8 @@ class Delta:
 
     def add_change(self, change: Change) -> None:
         """Add a change, merging if one already exists for this entity."""
+        if change.is_empty():
+            return
         if change.entity_id in self._data:
             self.merge_change_with_priority(change)
         else:
@@ -163,7 +165,8 @@ class Delta:
         first_change = self._data.get(change.entity_id)
 
         if first_change is None:
-            self._data[change.entity_id] = change
+            if not change.is_empty():
+                self._data[change.entity_id] = change
             return
 
         first_ct = first_change.type()

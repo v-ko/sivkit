@@ -68,7 +68,7 @@ export function createInitialStorageProxyState(): StorageProxyState {
     };
 }
 
-export type RepoUpdateNotifiedSignature = (update: RepoUpdateData) => void;
+export type RepoUpdateNotifiedSignature = (update: RepoUpdateData, requestId?: string) => void;
 
 // ---------------------------------------------------------------------------
 // Proxy
@@ -157,7 +157,7 @@ export class StorageServiceProxy {
             case 'repoUpdate': {
                 log.info('Received local storage update', msg);
                 const cb = this._projectUpdateCallbacks.get(msg.projectId);
-                if (cb) cb(msg.update);
+                if (cb) cb(msg.update, msg.requestId);
                 break;
             }
             case 'error':

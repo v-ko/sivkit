@@ -85,3 +85,49 @@ test("healing fixes lost edits forward and keeps recorded commits", async () => 
     expect(fixed.tree.rootHash()).toBe(c6.snapshotHash);
     expect((await healHistory(adapter, "main", head)).actions).toEqual([]);
 });
+
+test("replay and healing tolerate legacy commits with empty or no-op changes", async () => {
+    const project = new InMemoryStore();
+    const a = new DummyPage({ id: "a", parent_id: "", name: "a" });
+    const b = new DummyPage({ id: "b", parent_id: "", name: "b" });
+    const c1 = await record(project, [Change.create(a), Change.create(b)], "c1", "");
+
+    // Simulate a legacy commit carrying an empty entry and a no-op update alongside a real change.
+    const a2 = renamed(a, "a2");
+    project.applyDelta(Delta.fromChanges([Change.update(a, a2)]));
+    const c2 = new Commit({
+        id: "c2",
+        parent_id: "c1",
+        snapshot_hash: (await buildHashTree(project)).rootHash(),
+        timestamp: 0,
+        message: "legacy",
+        delta_data: {
+            a: Change.update(a, a2).data,
+            b: ["b", {}, {}],
+        },
+    });
+    const a3 = renamed(a2, "a3");
+    project.applyDelta(Delta.fromChanges([Change.update(a2, a3)]));
+    const c3 = new Commit({
+        id: "c3",
+        parent_id: "c2",
+        snapshot_hash: (await buildHashTree(project)).rootHash(),
+        timestamp: 0,
+        message: "noop-update",
+        delta_data: {
+            a: Change.update(a2, a3).data,
+            b: ["b", { name: "b" }, { name: "b" }],
+        },
+    });
+
+    const adapter = new InMemoryVcsAdapter();
+    await adapter.applyUpdate({
+        addedCommits: [c1, c2, c3], removedCommits: [], updatedCommits: [],
+        addedBranches: [{ name: "main", head_commit_id: "c3" }], updatedBranches: [], removedBranches: [],
+    });
+
+    const replayed = await replayHistory(adapter, "main");
+    expect(replayed.error).toBeNull();
+    expect(replayed.mismatches.size).toBe(0);
+    expect((await healHistory(adapter, "main", [...project.find()])).actions).toEqual([]);
+});

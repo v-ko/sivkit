@@ -103,5 +103,37 @@
         "outer":["outer",{},{"id":"outer","parent_id":"","type_name":"TestPage","name":"outer"}]
       }
     ]
+  },
+  {
+    "name": "empty-and-noop-changes",
+    "entities": [
+      {"id":"a","parent_id":"","type_name":"TestPage","name":"first"},
+      {"id":"b","parent_id":"","type_name":"TestPage","name":"keep"}
+    ],
+    "deltas": [
+      {
+        "a":["a",{"name":"first"},{"name":"second"}],
+        "b":["b",{},{}]
+      },
+      {
+        "a":["a",{"name":"second"},{"name":"third"}],
+        "b":["b",{"name":"keep"},{"name":"keep"}]
+      }
+    ],
+    "expected_states": [
+      [
+        {"id":"a","parent_id":"","type_name":"TestPage","name":"first"},
+        {"id":"b","parent_id":"","type_name":"TestPage","name":"keep"}
+      ],
+      [
+        {"id":"a","parent_id":"","type_name":"TestPage","name":"second"},
+        {"id":"b","parent_id":"","type_name":"TestPage","name":"keep"}
+      ],
+      [
+        {"id":"a","parent_id":"","type_name":"TestPage","name":"third"},
+        {"id":"b","parent_id":"","type_name":"TestPage","name":"keep"}
+      ]
+    ],
+    "check_composition": true
   }
 ]

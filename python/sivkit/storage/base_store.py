@@ -137,7 +137,8 @@ class Store:
         try:
             for change in delta.changes():
                 applied_change = self._apply_change_core(change)
-                applied.add_change(applied_change)
+                if not applied_change.is_empty():
+                    applied.add_change(applied_change)
         except BaseException:
             self._undo_core(applied)
             raise

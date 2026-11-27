@@ -662,4 +662,33 @@ describe("StorageService base functionality", () => {
         await service.unloadProject(projectId);
     });
 
+    test('StorageServiceProxy forwards requestId for local commits and omits it for remote deltas', async () => {
+        const proxy = createProxy();
+        proxy.setupInMainThread();
+        const service = (proxy as any)._service as StorageService;
+        const received: Array<{ requestId?: string; commitId?: string }> = [];
+
+        await proxy.createProject(projectId, projectStorageConfig);
+        await proxy.loadProject(projectId, projectStorageConfig, (update, requestId) => {
+            received.push({
+                requestId,
+                commitId: update.upsertedCommits.at(-1)?.id,
+            });
+        });
+
+        const p1 = new DummyPage({ id: 'req-p1', parent_id: '', name: 'Page 1' });
+        await proxy.commit(
+            projectId,
+            Delta.fromChanges([Change.create(p1)]).data,
+            'local commit',
+            { requestId: 'client-1' },
+        );
+
+        const p2 = new DummyPage({ id: 'req-p2', parent_id: '', name: 'Page 2' });
+        await service.handleRemoteDelta(projectId, Delta.fromChanges([Change.create(p2)]));
+
+        expect(received.map(r => r.requestId)).toEqual(['client-1', undefined]);
+        await proxy.unloadProject(projectId);
+    });
+
 });
