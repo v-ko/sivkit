@@ -12,6 +12,7 @@ import json
 import logging
 
 from sivkit.storage.base_store import Store
+from sivkit.storage.origin import Origin
 from sivkit.storage.websocket_sync_service import WebSocketSyncService
 
 log = logging.getLogger(__name__)
@@ -40,8 +41,14 @@ class WebSocketsClientSync:
         url: str,
         store: Store,
         role: str = "receiver",
+        *,
+        reconnect: bool = False,
         **kwargs,
     ) -> None:
+        if reconnect:
+            raise NotImplementedError(
+                "Auto-reconnect is not implemented in WebSocketsClientSync yet."
+            )
         self._url = url
         self._store = store
         self._sync = WebSocketSyncService(
@@ -54,6 +61,10 @@ class WebSocketsClientSync:
     @property
     def sync_service(self) -> WebSocketSyncService:
         return self._sync
+
+    @property
+    def origin(self) -> Origin:
+        return self._sync.origin
 
     @property
     def done(self) -> asyncio.Future[None]:

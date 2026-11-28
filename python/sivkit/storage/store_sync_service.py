@@ -21,6 +21,7 @@ from collections.abc import AsyncGenerator
 from sivkit.libs.model import dump_to_dict, get_schema_version
 from sivkit.storage.delta import Delta, DeltaData
 from sivkit.storage.in_memory_store import InMemoryStore
+from sivkit.storage.origin import Origin
 from sivkit.storage.vcs_adapter import (
     SchemaMismatchPolicy,
     SchemaVersionMismatchError,
@@ -90,7 +91,7 @@ class StoreSyncService:
             "entities": entities,
         }
 
-    def on_store_changes(self, delta: Delta, origin: str | None = None) -> None:
+    def on_store_changes(self, delta: Delta, origin: Origin | None = None) -> None:
         """Record a delta and notify all SSE subscribers.
 
         Designed to be a store on-changes callback (synchronous).

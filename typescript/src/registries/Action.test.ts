@@ -1,4 +1,5 @@
 import { InMemoryStore } from "../storage/domain-store/InMemoryStore";
+import { Origin } from "../storage/domain-store/Origin";
 import { indexConfigs, DummyPage } from "sivkit/storage/test-utils";
 import { Delta } from "../model/Delta";
 import { Change } from "../model/Change";
@@ -37,6 +38,10 @@ describe("registerRootActionChangesHandler", () => {
         expect(fired).toEqual([]);
         store.loadData([page('l')]);
 
+        const remoteOrigin = new Origin('remote');
+        const sameNameOther = new Origin('remote');
+        expect(remoteOrigin).not.toBe(sameNameOther);
+
         class Actions {
             @action({ issuer: 'service' })
             inner() { store.insertOne(page('a')); }
@@ -44,7 +49,7 @@ describe("registerRootActionChangesHandler", () => {
             @action
             outer() {
                 this.inner();
-                store.applyDelta(Delta.fromChanges([Change.create(page('b'))]), 'remote');
+                store.applyDelta(Delta.fromChanges([Change.create(page('b'))]), remoteOrigin);
             }
 
             @action
@@ -57,8 +62,10 @@ describe("registerRootActionChangesHandler", () => {
         expect(root.name).toBe('[user]outer');
         expect(changes.map(c => [c.action.name, c.origin])).toEqual([
             ['[service]inner', undefined],
-            ['[user]outer', 'remote'],
+            ['[user]outer', remoteOrigin],
         ]);
+        expect(changes[1].origin).toBe(remoteOrigin);
+        expect(changes[1].origin).not.toBe(sameNameOther);
         expect(changes[1].delta.change('b')).toBeDefined();
         expect(calls[1].changes).toEqual([]);
         expect(other.length).toBe(2);

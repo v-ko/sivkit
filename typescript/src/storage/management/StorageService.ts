@@ -8,6 +8,7 @@ import { getLogger } from '../../logging';
 import { addChannel, Channel, getChannel, Subscription } from '../../registries/Channel';
 import { CommitData } from '../version-control/Commit';
 import { CommitGraphData } from '../version-control/CommitGraph';
+import type { Origin } from '../domain-store/Origin';
 import { squashBranchHistory } from './sync-utils';
 
 let log = getLogger('StorageService')
@@ -79,8 +80,6 @@ export interface StorageServiceInterface {
 }
 
 export interface StorageCommitOptions {
-    /** Origin forwarded to headStore.applyDelta (`'remote'` suppresses echo). */
-    origin?: string;
     /** Ephemeral correlation ID echoed on the BroadcastChannel repoUpdate envelope. */
     requestId?: string;
 }
@@ -366,7 +365,7 @@ export class StorageService implements StorageServiceInterface {
                 repoManager,
                 delta,
                 'External remote change',
-                'remote',
+                repoManager.remoteStore?.origin,
             );
             if (!derivedDelta.isEmpty()) {
                 await this._commitAndBroadcast(
@@ -395,7 +394,7 @@ export class StorageService implements StorageServiceInterface {
         repoManager: ProjectStorageManager,
         delta: Delta,
         message: string,
-        origin?: string,
+        origin?: Origin,
         requestId?: string,
     ): Promise<CommitData | null> {
         if (delta.isEmpty()) {
@@ -459,7 +458,7 @@ export class StorageService implements StorageServiceInterface {
             repoManager,
             new Delta(deltaData),
             message,
-            options?.origin,
+            undefined,
             options?.requestId,
         );
         return {

@@ -1,6 +1,7 @@
 import * as Comlink from "comlink";
 import { InMemoryStore } from "../domain-store/InMemoryStore";
 import { InMemoryAsyncStore } from "../domain-store/AsyncStore";
+import { Origin } from "../domain-store/Origin";
 import { indexConfigs, DummyNote, DummyPage } from "sivkit/storage/test-utils";
 import { Delta } from "../../model/Delta";
 import { Change } from "../../model/Change";
@@ -63,8 +64,8 @@ describe("SyncedStore & AsyncStore", () => {
         const synced = new TestSyncedStore();
         synced.setStore(inner);
 
-        // 1. Rejected push rolls back inner store cleanly and emits a compensating 'rollback' delta.
-        const onChangesEvents: Array<{ delta: Delta; origin?: string }> = [];
+        // 1. Rejected push rolls back inner store cleanly and emits a compensating rollbackOrigin delta.
+        const onChangesEvents: Array<{ delta: Delta; origin?: Origin }> = [];
         inner.addOnChangesCallback((d, origin) => onChangesEvents.push({ delta: d, origin }));
         synced.onPush = async () => {
             throw new SyncRejectedError('Invalid filename', 'rejected');
@@ -74,7 +75,7 @@ describe("SyncedStore & AsyncStore", () => {
             code: 'rejected',
         });
         expect(await synced.findOne({ id: 'bad' })).toBeUndefined();
-        expect(onChangesEvents.map(e => e.origin)).toEqual([undefined, 'rollback']);
+        expect(onChangesEvents.map(e => e.origin)).toEqual([undefined, synced.rollbackOrigin]);
 
         // 2. Accepted push filters conflicting changes before pushing and applies on acceptance.
         synced.pushed.length = 0;
@@ -93,11 +94,16 @@ describe("SyncedStore & AsyncStore", () => {
         expect(Object.keys(applied.data)).toEqual(['n1']);
         expect(((await synced.findOne({ id: 'n1' })) as DummyNote).testProp).toBe('updated');
 
-        // 3. origin: 'remote' applies locally without calling pushDelta.
+        // 3. Matching origin applies locally without calling pushDelta; a distinct same-name token still pushes.
         synced.pushed.length = 0;
-        await synced.applyDelta(createPageDelta('ext'), 'remote', true);
+        await synced.applyDelta(createPageDelta('ext'), synced.origin, true);
         expect(synced.pushed).toHaveLength(0);
         expect(await synced.findOne({ id: 'ext' })).toBeDefined();
+
+        const other = new TestSyncedStore();
+        expect(other.origin).not.toBe(synced.origin);
+        await synced.applyDelta(createPageDelta('other-ext'), other.origin, true);
+        expect(synced.pushed).toHaveLength(1);
 
         // 4. InMemoryAsyncStore provides the same AsyncStore surface for local-only repos.
         const localAsync = new InMemoryAsyncStore(new InMemoryStore(indexConfigs));

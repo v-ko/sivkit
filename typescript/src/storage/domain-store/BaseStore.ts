@@ -2,6 +2,7 @@ import { Change } from "../../model/Change";
 import { Entity, EntityData, SerializedEntityData, dumpToDict, loadFromDict, transformedEntity } from "../../model/Entity";
 import { Delta } from "../../model/Delta";
 import { assertInAction } from "../../registries/Action";
+import { Origin } from "./Origin";
 
 // a searchFilter is a dict, where there can be an id, a parent_id, a type or any other property
 export interface SearchFilter {
@@ -21,7 +22,7 @@ export class IrrationalStorageOperation extends Error {
     }
 }
 
-export type OnChangesCallback = (delta: Delta, origin?: string) => void;
+export type OnChangesCallback = (delta: Delta, origin?: Origin) => void;
 
 export abstract class Store {
     /** When set, notifying operations must run inside an action (checked before the change). */
@@ -49,7 +50,7 @@ export abstract class Store {
      * pass the reversed delta to the callbacks that already saw them, and
      * rethrow. Atomicity across separate store calls is the caller's concern.
      */
-    protected _fireOnChangesWithRollback(delta: Delta, origin?: string): void {
+    protected _fireOnChangesWithRollback(delta: Delta, origin?: Origin): void {
         const notified: OnChangesCallback[] = [];
         try {
             for (const callback of [...this._onChangesCallbacks]) {
@@ -93,7 +94,7 @@ export abstract class Store {
         return entities.map(entity => this.updateOne(entity))
     }
     /** Apply a single change, firing the callbacks with the given origin. */
-    applyChange(change: Change, origin?: string): Change {
+    applyChange(change: Change, origin?: Origin): Change {
         this._assertInActionIfRequired();
         this._applyingInternally = true;
         let appliedChange: Change;
@@ -146,7 +147,7 @@ export abstract class Store {
     protected _loaded: boolean = false;
 
     /** Load initial data into an empty (or cleared) store. Can only be called once, or again after clear(). */
-    loadData(entities: Entity<EntityData>[], _origin?: string): Delta {
+    loadData(entities: Entity<EntityData>[], _origin?: Origin): Delta {
         if (this._loaded) {
             throw new Error('Store already has data loaded. Call clear() before loading again.');
         }
@@ -169,7 +170,7 @@ export abstract class Store {
      * Atomic: if a change or a callback throws, the store is left unchanged.
      * Skipped irrational operations do not count as failures.
      */
-    applyDelta(delta: Delta, origin?: string, skipIrrationalOperations: boolean = false): Delta {
+    applyDelta(delta: Delta, origin?: Origin, skipIrrationalOperations: boolean = false): Delta {
         this._assertInActionIfRequired();
         this._applyingInternally = true;
 

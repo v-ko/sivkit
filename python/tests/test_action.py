@@ -19,6 +19,7 @@ from sivkit.libs.projection import _projections, is_in_projection, register_proj
 from sivkit.storage.change import Change
 from sivkit.storage.delta import Delta
 from sivkit.storage.in_memory_store import InMemoryStore
+from sivkit.storage.origin import Origin
 from sivkit.storage.websocket_sync_service import WebSocketSyncService
 
 
@@ -180,6 +181,10 @@ def test_root_action_changes_handler():
     assert store.find_one(id=a.id) is None and fired == []
     store.load_data([_ActionTestEntity()])
 
+    remote_origin = Origin("remote")
+    same_name_other = Origin("remote")
+    assert remote_origin is not same_name_other
+
     @action("test.inner", issuer="service")
     def inner():
         store.insert_one(a)
@@ -187,7 +192,7 @@ def test_root_action_changes_handler():
     @action("test.outer")
     def outer():
         inner()
-        store.apply_delta(_create_delta(b), origin="remote")
+        store.apply_delta(_create_delta(b), origin=remote_origin)
 
     @action("test.noop")
     def noop():
@@ -199,8 +204,10 @@ def test_root_action_changes_handler():
     assert root.name == "[user]test.outer"
     assert [(c.action.name, c.origin) for c in changes] == [
         ("[service]test.inner", None),
-        ("[user]test.outer", "remote"),
+        ("[user]test.outer", remote_origin),
     ]
+    assert changes[1].origin is remote_origin
+    assert changes[1].origin is not same_name_other
     assert changes[1].delta.change(b.id).is_create()
     assert calls[1][1] == [] and len(other) == 2
 

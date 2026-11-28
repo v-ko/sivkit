@@ -608,7 +608,7 @@ describe("StorageService base functionality", () => {
         await service.loadProject(projectId, remoteConfig);
         const manager = (service as any).repoManagers[projectId] as ProjectStorageManager;
         expect(fetchMock).toHaveBeenCalledTimes(1);
-        // Initial seed commit uses origin: 'remote' and never echoes back to pushDelta.
+        // Initial seed commit uses remoteStore.origin and never echoes back to pushDelta.
         expect(pushedDeltas).toEqual([]);
         committedIds.length = 0;
 

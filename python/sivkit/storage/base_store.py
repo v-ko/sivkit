@@ -6,8 +6,9 @@ from sivkit.libs.action import check_in_action
 from sivkit.libs.model import load_from_dict, transformed_entity
 from sivkit.storage.change import Change
 from sivkit.storage.delta import Delta
+from sivkit.storage.origin import Origin
 
-OnChangesCallback = Callable[[Delta, str | None], None]
+OnChangesCallback = Callable[[Delta, Origin | None], None]
 
 
 class Store:
@@ -31,12 +32,12 @@ class Store:
         if self.require_action:
             check_in_action()
 
-    def _fire_on_changes(self, delta: Delta, origin: str | None = None) -> None:
+    def _fire_on_changes(self, delta: Delta, origin: Origin | None = None) -> None:
         for cb in list(self._on_changes_callbacks):
             cb(delta, origin)
 
     def _fire_on_changes_with_rollback(
-        self, delta: Delta, origin: str | None = None
+        self, delta: Delta, origin: Origin | None = None
     ) -> None:
         """Fire the on_changes callbacks; if any raises, undo this call's
         changes, pass the reversed delta to the callbacks that already saw
@@ -91,7 +92,7 @@ class Store:
     def update(self, batch: list[Entity]) -> list[Change]:
         return [self.update_one(entity) for entity in batch]
 
-    def apply_change(self, change: Change, origin: str | None = None) -> Change:
+    def apply_change(self, change: Change, origin: Origin | None = None) -> Change:
         self._assert_in_action_if_required()
         self._applying_internally = True
         try:
@@ -108,7 +109,7 @@ class Store:
 
     _loaded: bool = False
 
-    def load_data(self, entities: list[Entity], origin: str | None = None) -> Delta:
+    def load_data(self, entities: list[Entity], origin: Origin | None = None) -> Delta:
         """Load initial data into an empty (or cleared) store. Can only be called once, or again after clear()."""
         if self._loaded:
             raise RuntimeError(
@@ -125,7 +126,7 @@ class Store:
 
         return Delta.from_changes(changes)
 
-    def apply_delta(self, delta: Delta, origin: str | None = None) -> Delta:
+    def apply_delta(self, delta: Delta, origin: Origin | None = None) -> Delta:
         """Apply all changes in a Delta to the store. Returns the applied delta.
 
         Atomic: if a change or a callback raises, the store is left unchanged.

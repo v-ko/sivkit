@@ -2,6 +2,7 @@ import { Change } from "../../model/Change";
 import { Delta } from "../../model/Delta";
 import { IrrationalStorageOperation } from "./BaseStore";
 import { InMemoryStore } from "./InMemoryStore";
+import { Origin } from "./Origin";
 import { indexConfigs, DummyPage, DummyNote } from "sivkit/storage/test-utils";
 
 describe("InMemoryStore", () => {
@@ -170,5 +171,26 @@ describe("InMemoryStore", () => {
         store.applyDelta(delta, undefined, true);
         expect(store.findOne({ id: "new" })).toBeDefined();
         expect((store.findOne({ id: "keep" }) as DummyPage).name).toBe("Changed");
+
+        // Rollback preserves the exact Origin reference when a later listener throws
+        const peerOrigin = new Origin("peer");
+        const seen: Array<{ delta: Delta; origin?: Origin }> = [];
+        const observer = (d: Delta, o?: Origin) => seen.push({ delta: d, origin: o });
+        const boom = () => { throw new Error("boom"); };
+        store.addOnChangesCallback(observer);
+        store.addOnChangesCallback(boom);
+        try {
+            expect(() => store.applyDelta(
+                Delta.fromChanges([Change.create(new DummyPage({ id: "rb", parent_id: '', name: "RB" }))]),
+                peerOrigin,
+            )).toThrow("boom");
+        } finally {
+            store.removeOnChangesCallback(boom);
+            store.removeOnChangesCallback(observer);
+        }
+        expect(seen.map(s => s.origin)).toEqual([peerOrigin, peerOrigin]);
+        expect(seen[0].origin).toBe(peerOrigin);
+        expect(seen[1].origin).toBe(peerOrigin);
+        expect(store.findOne({ id: "rb" })).toBeUndefined();
     });
 });

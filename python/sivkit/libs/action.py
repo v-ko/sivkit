@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import functools
 import logging
 import time
@@ -8,6 +10,7 @@ from typing import TYPE_CHECKING, Callable
 if TYPE_CHECKING:
     from sivkit.storage.base_store import Store
     from sivkit.storage.delta import Delta
+    from sivkit.storage.origin import Origin
 
 log = logging.getLogger(__name__)
 
@@ -51,7 +54,7 @@ class ActionState:
         self.run_state = ActionRunStates.COMPLETED
         self.duration = time.time() - self.start_time
 
-    def copy(self) -> "ActionState":
+    def copy(self) -> ActionState:
         c = ActionState(self.name)
         c.run_state = self.run_state
         c.start_time = self.start_time
@@ -78,8 +81,8 @@ _root_action_completed_hooks: list[Callable] = []
 class DomainStoreChange:
     """One store notification recorded during a root action."""
 
-    delta: "Delta"
-    origin: str | None
+    delta: Delta
+    origin: Origin | None
     # The innermost action running when the change was committed.
     action: ActionState
 
@@ -89,7 +92,7 @@ RootActionChangesHandler = Callable[[ActionState, list[DomainStoreChange]], None
 
 @dataclass
 class _ChangesRegistration:
-    store: "Store"
+    store: Store
     handler: RootActionChangesHandler
     changes: list[DomainStoreChange]
 
@@ -98,7 +101,7 @@ _changes_registrations: list[_ChangesRegistration] = []
 
 
 def register_root_action_changes_handler(
-    store: "Store", handler: RootActionChangesHandler
+    store: Store, handler: RootActionChangesHandler
 ) -> Callable[[], None]:
     """Record the store's changes per root action and hand them to the handler
     when the root action completes (called on every root action, with possibly
@@ -107,7 +110,7 @@ def register_root_action_changes_handler(
     log.info("register_root_action_changes_handler called")
     registration = _ChangesRegistration(store, handler, [])
 
-    def callback(delta: "Delta", origin: str | None) -> None:
+    def callback(delta: Delta, origin: Origin | None) -> None:
         registration.changes.append(
             DomainStoreChange(delta, origin, _action_call_stack[-1])
         )

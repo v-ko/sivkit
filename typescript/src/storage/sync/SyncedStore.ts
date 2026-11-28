@@ -6,6 +6,7 @@ import { action } from "../../registries/Action";
 import { AsyncStore } from "../domain-store/AsyncStore";
 import { SearchFilter, SerializedStoreData } from "../domain-store/BaseStore";
 import { InMemoryStore } from "../domain-store/InMemoryStore";
+import { Origin } from "../domain-store/Origin";
 
 const log = getLogger('SyncedStore');
 
@@ -46,14 +47,20 @@ export type RemoteDeltaHandler = (delta: Delta) => Promise<void> | void;
  * Supports two usage modes:
  * - Optimistic (e.g. config store): callers mutate `store` synchronously and
  *   forward local deltas to `pushDelta` via `store.addOnChangesCallback`.
- * - Write-through (e.g. Repository head store): callers invoke async
- *   `applyDelta(delta, origin, skipIrrational)`, which filters conflicts on
- *   `store`, pushes to the remote first (unless `origin === 'remote'`), and
- *   only mutates `store` once accepted.
+ * - Write-through / optimistic `applyDelta` (e.g. Repository head store):
+ *   callers invoke async `applyDelta(delta, origin, skipIrrational)`, which
+ *   applies locally first, pushes to the remote (unless `origin === this.origin`),
+ *   and rolls back on failure.
  */
 export abstract class SyncedStore implements AsyncStore {
+    readonly origin: Origin;
+    readonly rollbackOrigin: Origin = new Origin('rollback');
     protected _store: InMemoryStore | null = null;
     private _onRemoteDelta: RemoteDeltaHandler | null = null;
+
+    constructor(originName?: string) {
+        this.origin = new Origin(originName ?? new.target.name);
+    }
 
     setStore(store: InMemoryStore): void {
         this._store = store;
@@ -91,25 +98,25 @@ export abstract class SyncedStore implements AsyncStore {
 
     async applyDelta(
         delta: Delta,
-        origin?: string,
+        origin?: Origin,
         skipIrrationalOperations: boolean = false,
     ): Promise<Delta> {
         const applied = this._applyLocalDelta(delta, origin, skipIrrationalOperations);
-        if (applied.isEmpty() || origin === 'remote') {
+        if (applied.isEmpty() || origin === this.origin) {
             return applied;
         }
         try {
             await this.pushDelta(applied);
             return applied;
         } catch (err) {
-            this._applyLocalDelta(applied.reversed(), 'rollback', true);
+            this._applyLocalDelta(applied.reversed(), this.rollbackOrigin, true);
             throw err;
         }
     }
 
-    private _applyLocalDelta(
+    protected _applyLocalDelta(
         delta: Delta,
-        origin: string | undefined,
+        origin: Origin | undefined,
         skipIrrationalOperations: boolean,
     ): Delta {
         if (this.store.requireAction) {
@@ -121,7 +128,7 @@ export abstract class SyncedStore implements AsyncStore {
     @action({ name: 'applySyncedDelta', issuer: 'service' })
     private _applyLocalDeltaInAction(
         delta: Delta,
-        origin: string | undefined,
+        origin: Origin | undefined,
         skipIrrationalOperations: boolean,
     ): Delta {
         return this.store.applyDelta(delta, origin, skipIrrationalOperations);
@@ -129,27 +136,38 @@ export abstract class SyncedStore implements AsyncStore {
 
     // -- Receive-side apply seam -------------------------------------------
 
-    protected applyRemoteDelta(delta: Delta, skipIrrationalOperations: boolean = false): void {
+    protected applyRemoteDelta(
+        delta: Delta,
+        skipIrrationalOperations: boolean = false,
+    ): Promise<void> | void {
         if (this._onRemoteDelta) {
-            void Promise.resolve(this._onRemoteDelta(delta)).catch(err => {
-                log.error('onRemoteDelta handler failed', err);
-            });
+            const result = this._onRemoteDelta(delta);
+            if (result && typeof (result as Promise<void>).then === 'function') {
+                return (result as Promise<void>).catch(err => {
+                    log.error('onRemoteDelta handler failed', err);
+                    throw err;
+                });
+            }
             return;
         }
         if (this.store.requireAction) {
             this._applyRemoteDeltaInAction(delta, skipIrrationalOperations);
         } else {
-            this.store.applyDelta(delta, 'remote', skipIrrationalOperations);
+            this.store.applyDelta(delta, this.origin, skipIrrationalOperations);
         }
     }
 
     /**
-     * Apply a full snapshot from the remote (e.g. `stale` or mid-session `full_state`).
-     * In Repository mode (`_onRemoteDelta` set), diffs against `this.store` and routes
-     * the diff through `applyRemoteDelta` so Repository stays in sync.
+     * Apply a full snapshot from the remote (e.g. `stale` or reconnect `full_state`).
+     * When `_onRemoteDelta` is set or `emitChanges` is true, diffs against
+     * `this.store` and routes the diff through `applyRemoteDelta` so listeners
+     * and projections observe the update. Otherwise performs a silent `loadData`.
      */
-    protected applyRemoteSnapshot(entities: Entity<EntityData>[]): void {
-        if (this._onRemoteDelta) {
+    protected applyRemoteSnapshot(
+        entities: Entity<EntityData>[],
+        emitChanges: boolean = false,
+    ): Promise<void> | void {
+        if (this._onRemoteDelta || emitChanges) {
             const remoteById = new Map(entities.map(e => [e.id, e]));
             const changes: Change[] = [];
             for (const remote of entities) {
@@ -168,17 +186,17 @@ export abstract class SyncedStore implements AsyncStore {
             }
             const diff = Delta.fromChanges(changes);
             if (!diff.isEmpty()) {
-                this.applyRemoteDelta(diff, true);
+                return this.applyRemoteDelta(diff, true);
             }
             return;
         }
         this.store.clear();
-        this.store.loadData(entities, 'remote');
+        this.store.loadData(entities, this.origin);
     }
 
     @action({ name: 'applyRemoteDelta', issuer: 'service' })
     private _applyRemoteDeltaInAction(delta: Delta, skipIrrationalOperations: boolean): void {
-        this.store.applyDelta(delta, 'remote', skipIrrationalOperations);
+        this.store.applyDelta(delta, this.origin, skipIrrationalOperations);
     }
 
     // -- Sync lifecycle (subclasses) ---------------------------------------

@@ -6,6 +6,7 @@ from sivkit import Entity, entity_type
 from sivkit.storage.change import Change
 from sivkit.storage.delta import Delta
 from sivkit.storage.in_memory_store import InMemoryStore
+from sivkit.storage.origin import Origin
 
 
 @entity_type
@@ -109,3 +110,26 @@ def test_apply_delta_is_atomic_when_a_change_fails():
     assert kept is not None
     assert kept.name == "original"
     assert received == []
+
+    # Rollback preserves the exact Origin token identity for previously notified listeners
+    peer_origin = Origin("peer")
+    same_name_other = Origin("peer")
+    assert peer_origin is not same_name_other
+    assert peer_origin != same_name_other
+    seen_origins: list[Origin | None] = []
+    observer = lambda _d, o: seen_origins.append(o)
+    store.add_on_changes_callback(observer)
+    store.add_on_changes_callback(_boom)
+    try:
+        with pytest.raises(_Boom):
+            store.apply_delta(
+                Delta.from_changes([Change.create(_StoreTestEntity(id="rb"))]),
+                origin=peer_origin,
+            )
+    finally:
+        store.remove_on_changes_callback(_boom)
+        store.remove_on_changes_callback(observer)
+    assert len(seen_origins) == 2
+    assert seen_origins[0] is peer_origin
+    assert seen_origins[1] is peer_origin
+    assert store.find_one(id="rb") is None

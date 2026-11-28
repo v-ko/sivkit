@@ -9,6 +9,7 @@ import { createId } from "../../util/base";
 import { HangingSubtreesError, HashTree, buildHashTree, updateHashTree } from "../version-control/HashTree";
 import { AsyncStore, InMemoryAsyncStore } from "../domain-store/AsyncStore";
 import { InMemoryStore, DEFAULT_INDEX_CONFIGS_LIST } from "../domain-store/InMemoryStore";
+import type { Origin } from "../domain-store/Origin";
 import { Entity, EntityData } from "../../model/Entity";
 import { InMemoryVcsAdapter } from "./InMemoryVcsAdapter";
 import { IndexedDBVcsAdapter } from "./IndexedDBVcsAdapter";
@@ -64,8 +65,8 @@ export interface RepoUpdateData {
 
 export interface CommitOptions {
     skipConflictingChanges?: boolean;
-    /** Origin forwarded to headStore.applyDelta (e.g. 'remote' suppresses echo). */
-    origin?: string;
+    /** Origin forwarded to headStore.applyDelta (matching headStore.origin suppresses echo). */
+    origin?: Origin;
 }
 
 export async function getVcsAdapter(config: VcsAdapterConfig): Promise<VcsAdapter> {
@@ -180,7 +181,7 @@ export class Repository {
                 // Populate headStore from provided entity data (e.g. remote store)
                 if (headStoreData.length > 0) {
                     const seedDelta = Delta.fromChanges(headStoreData.map(entity => Change.create(entity)));
-                    await repo.headStore.applyDelta(seedDelta, 'remote');
+                    await repo.headStore.applyDelta(seedDelta, repo.headStore.origin);
                 }
                 log.info(`Populated headStore from provided data: ${headStoreData.length} entities`);
                 repo._hashTree = await buildHashTree(repo.headStore);
@@ -307,7 +308,7 @@ export class Repository {
         try {
             await updateHashTree(this.hashTree, this.headStore, appliedDelta)
         } catch (e) {
-            await this.headStore.applyDelta(appliedDelta.reversed(), 'remote', true); // Restore the store state, commit is unsuccessful
+            await this.headStore.applyDelta(appliedDelta.reversed(), this.headStore.origin, true); // Restore the store state, commit is unsuccessful
             if (e instanceof HangingSubtreesError) {
                 throw Error('Error updating hashtree. You\'re probably trying to commit objects to the store who\'s parents are not present in it. Error: ' + e)
             }
@@ -421,7 +422,7 @@ export class Repository {
 
         let repoUpdate = sanityCheckAndHydrateInternalRepoUpdate(repoUpdateSlim, upsertedCommits);
 
-        await this._applyInternalUpdateToCache(repoUpdate, remoteGraph, 'remote');
+        await this._applyInternalUpdateToCache(repoUpdate, remoteGraph, this.headStore.origin);
     }
 
     async applyRepoUpdate(updateInfo: RepoUpdateData): Promise<void> {
@@ -437,7 +438,7 @@ export class Repository {
         await this._vcsAdapter.applyUpdate(repoUpdate);
 
         if (this._isCaching) {
-            await this._applyInternalUpdateToCache(repoUpdate, remoteGraph, 'remote');
+            await this._applyInternalUpdateToCache(repoUpdate, remoteGraph, this.headStore.origin);
         }
     }
 
@@ -521,7 +522,7 @@ export class Repository {
     async _applyInternalUpdateToCache(
         repoChanges: InternalRepoUpdate,
         remoteGraph: CommitGraph,
-        origin?: string,
+        origin?: Origin,
     ): Promise<void> {
         // If caching, apply the now-persisted changes to the in-memory cache
         const cacheGraph = this._commitGraph!;

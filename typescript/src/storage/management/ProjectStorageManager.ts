@@ -285,7 +285,7 @@ export class ProjectStorageManager {
                 );
                 if (headStoreData.length > 0) {
                     const initialDelta = Delta.fromChanges(headStoreData.map(e => Change.create(e)));
-                    await this._onDeviceRepo.commit(initialDelta, 'Initial commit from remote store', { origin: 'remote' });
+                    await this._onDeviceRepo.commit(initialDelta, 'Initial commit from remote store', { origin: rs?.origin });
                 }
             } else if (e instanceof CorruptVcsStoreError) {
                 // Version history is physically damaged and cannot be recovered in
@@ -302,7 +302,7 @@ export class ProjectStorageManager {
                 if (headStoreData && headStoreData.length > 0) {
                     // HEAD survives outside the VCS (remote store): rebuild is lossless.
                     const initialDelta = Delta.fromChanges(headStoreData.map(e => Change.create(e)));
-                    await this._onDeviceRepo.commit(initialDelta, 'Rebuild after VCS corruption', { origin: 'remote' });
+                    await this._onDeviceRepo.commit(initialDelta, 'Rebuild after VCS corruption', { origin: rs?.origin });
                     this._parentStorageService?.reportError(
                         'The local version history was damaged (likely due to an unclean shutdown) and has been rebuilt from the current project data. No data was lost, but commit history is gone.'
                     );
@@ -348,7 +348,7 @@ export class ProjectStorageManager {
                     );
                     if (headStoreData!.length > 0) {
                         const initialDelta = Delta.fromChanges(headStoreData!.map(e => Change.create(e)));
-                        await this._onDeviceRepo.commit(initialDelta, 'Re-seed after integrity failure', { origin: 'remote' });
+                        await this._onDeviceRepo.commit(initialDelta, 'Re-seed after integrity failure', { origin: rs.origin });
                     }
                     this._parentStorageService?.reportError(
                         'VCS integrity check failed. The version history was discarded and recreated from the current data. No data was lost, but commit history is gone.'

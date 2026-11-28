@@ -267,7 +267,9 @@ export class StorageServiceProxy {
         message: string,
         options?: StorageCommitOptions,
     ): Promise<CommitOperationResult> {
-        return this.service.commit(projectId, deltaData, message, options);
+        const wireOptions: StorageCommitOptions | undefined =
+            options?.requestId !== undefined ? { requestId: options.requestId } : undefined;
+        return this.service.commit(projectId, deltaData, message, wireOptions);
     }
 
     async sendToAddon(projectId: string, addonName: string, message: unknown): Promise<unknown> {

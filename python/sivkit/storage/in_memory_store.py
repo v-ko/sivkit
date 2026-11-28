@@ -7,6 +7,7 @@ from sivkit.libs.model import Entity
 from sivkit.storage.base_store import Store
 from sivkit.storage.change import Change
 from sivkit.storage.delta import Delta
+from sivkit.storage.origin import Origin
 from sivkit.util import find_many_by_props
 
 
@@ -197,10 +198,10 @@ class InMemoryStore(Store):
         for entity in search_set:
             yield entity.copy()
 
-    def load_data(self, entities: list[Entity], origin: str | None = None) -> Delta:
+    def load_data(self, entities: list[Entity], origin: Origin | None = None) -> Delta:
         self._assert_owner_thread()
         return super().load_data(entities, origin)
 
-    def apply_delta(self, delta: Delta, origin: str | None = None) -> Delta:
+    def apply_delta(self, delta: Delta, origin: Origin | None = None) -> Delta:
         self._assert_owner_thread()
         return super().apply_delta(delta, origin)

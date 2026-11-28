@@ -2,6 +2,7 @@ import { runInAction } from "mobx";
 import { getLogger } from "../logging";
 import type { Delta } from "../model/Delta";
 import type { Store } from "../storage/domain-store/BaseStore";
+import type { Origin } from "../storage/domain-store/Origin";
 
 const log = getLogger('Action library');
 
@@ -18,7 +19,7 @@ let _rootActionCompletedHooks: Array<RootActionCompletedHook> = [];
 /** One store notification recorded during a root action. */
 export interface DomainStoreChange {
     delta: Delta;
-    origin?: string;
+    origin?: Origin;
     /** The innermost action running when the change was committed. */
     action: ActionState;
 }
@@ -48,7 +49,7 @@ export function registerRootActionChangesHandler(
 ): () => void {
     log.info('registerRootActionChangesHandler called')
     const registration: ChangesRegistration = { store, handler, changes: [] };
-    const callback = (delta: Delta, origin?: string) => {
+    const callback = (delta: Delta, origin?: Origin) => {
         registration.changes.push({
             delta,
             origin,

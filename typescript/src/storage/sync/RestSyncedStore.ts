@@ -33,6 +33,7 @@ export class RestSyncedStore extends SyncedStore {
     private _seq: number = 0;
     private _ownSeqs: Set<number> = new Set();
     private _abortController: AbortController | null = null;
+    private _streamGen: number = 0;
     private _disposed: boolean = false;
 
     constructor(config: RestSyncedStoreConfig) {
@@ -73,6 +74,17 @@ export class RestSyncedStore extends SyncedStore {
     // -- Snapshot & initialization -----------------------------------------
 
     async fetchEntities(filter?: Record<string, unknown>): Promise<SerializedEntityData[]> {
+        const { entities, seq } = await this._fetchEntitiesWithSeq(filter);
+        const hasFilter = Boolean(filter && Object.values(filter).some(v => v !== undefined));
+        if (!hasFilter && typeof seq === 'number') {
+            this._seq = seq;
+        }
+        return entities;
+    }
+
+    private async _fetchEntitiesWithSeq(
+        filter?: Record<string, unknown>,
+    ): Promise<{ entities: SerializedEntityData[]; seq?: number }> {
         const url = new URL(`${this._endpoint}/entities`);
         if (filter) {
             for (const [key, value] of Object.entries(filter)) {
@@ -95,10 +107,10 @@ export class RestSyncedStore extends SyncedStore {
             entities?: SerializedEntityData[];
             seq?: number;
         };
-        if (typeof payload.seq === 'number') {
-            this._seq = payload.seq;
-        }
-        return payload.entities ?? [];
+        return {
+            entities: payload.entities ?? [],
+            seq: typeof payload.seq === 'number' ? payload.seq : undefined,
+        };
     }
 
     async initialize(): Promise<void> {
@@ -106,7 +118,7 @@ export class RestSyncedStore extends SyncedStore {
         if (this._store) {
             const entities = entityDicts.map(d => loadFromDict(d));
             this._store.clear();
-            this._store.loadData(entities, 'remote');
+            this._store.loadData(entities, this.origin);
         }
         this.startStream();
     }
@@ -165,24 +177,26 @@ export class RestSyncedStore extends SyncedStore {
     startStream(): void {
         if (this._disposed || this._abortController) return;
         const controller = new AbortController();
+        const gen = ++this._streamGen;
         this._abortController = controller;
-        void this._connectStream(controller.signal);
+        void this._connectStream(controller.signal, gen);
     }
 
     stopStream(): void {
+        this._streamGen++;
         if (this._abortController) {
             this._abortController.abort();
             this._abortController = null;
         }
     }
 
-    private async _connectStream(signal: AbortSignal): Promise<void> {
+    private async _connectStream(signal: AbortSignal, gen: number): Promise<void> {
         let reported = false;
-        while (!this._disposed && !signal.aborted) {
+        while (!this._disposed && !signal.aborted && this._streamGen === gen) {
             try {
-                await this._streamOnce(signal);
+                await this._streamOnce(signal, gen);
             } catch (e) {
-                if (this._disposed || signal.aborted) break;
+                if (this._disposed || signal.aborted || this._streamGen !== gen) break;
                 if (e instanceof SchemaVersionMismatchError) {
                     this.stopStream();
                     this._onStreamError?.(e.message);
@@ -191,12 +205,13 @@ export class RestSyncedStore extends SyncedStore {
                 if (!reported) log.error('RestSyncedStore: stream error:', e);
                 reported = true;
             }
-            if (this._disposed || signal.aborted) break;
+            if (this._disposed || signal.aborted || this._streamGen !== gen) break;
             await new Promise(r => setTimeout(r, this._reconnectDelayMs));
         }
     }
 
-    private async _streamOnce(signal: AbortSignal): Promise<void> {
+    private async _streamOnce(signal: AbortSignal, gen: number): Promise<void> {
+        const isCurrentStream = () => !this._disposed && !signal.aborted && this._streamGen === gen;
         const headers = this._buildHeaders();
         if (this._seq > 0) {
             headers['Last-Event-ID'] = String(this._seq);
@@ -212,7 +227,7 @@ export class RestSyncedStore extends SyncedStore {
         if (!response.ok) {
             const payload = await response.json().catch(() => null);
             this._throwIfSchemaMismatch(response, payload);
-            if (this._disposed || signal.aborted) return;
+            if (!isCurrentStream()) return;
             const detail = typeof payload?.detail === 'string' ? `: ${payload.detail}` : '';
             const status = `${response.status} ${response.statusText}`.trim();
             this.stopStream();
@@ -223,52 +238,73 @@ export class RestSyncedStore extends SyncedStore {
         const reader = response.body!.getReader();
         const decoder = new TextDecoder();
         let buffer = '';
+        let completed = false;
 
         try {
             while (true) {
                 const { done, value } = await reader.read();
-                if (done) break;
+                if (done) {
+                    completed = true;
+                    break;
+                }
 
                 buffer += decoder.decode(value, { stream: true });
                 const parts = buffer.split('\n\n');
                 buffer = parts.pop()!;
 
                 for (const part of parts) {
+                    if (!isCurrentStream()) return;
                     if (!part.trim()) continue;
                     const event = this._parseSSEEvent(part);
 
                     if (event.type === 'stale') {
                         log.info('RestSyncedStore: stale, reloading snapshot');
-                        const entityDicts = await this.fetchEntities();
+                        const { entities: entityDicts, seq: snapshotSeq } =
+                            await this._fetchEntitiesWithSeq();
+                        if (!isCurrentStream()) return;
                         if (this._store) {
-                            this.applyRemoteSnapshot(entityDicts.map(d => loadFromDict(d)));
+                            await this.applyRemoteSnapshot(entityDicts.map(d => loadFromDict(d)));
+                        }
+                        if (isCurrentStream() && typeof snapshotSeq === 'number') {
+                            this._seq = snapshotSeq;
                         }
                         return;
                     }
 
+                    let eventSeq: number | undefined;
                     if (event.id) {
                         const seq = parseInt(event.id, 10);
                         if (!isNaN(seq)) {
-                            this._seq = seq;
+                            eventSeq = seq;
                             if (this._ownSeqs.has(seq)) {
                                 this._ownSeqs.delete(seq);
+                                if (isCurrentStream()) this._seq = seq;
                                 continue;
                             }
                         }
                     }
 
-                    if (!event.data) continue;
+                    if (!event.data) {
+                        if (isCurrentStream() && eventSeq !== undefined) this._seq = eventSeq;
+                        continue;
+                    }
                     const parsed = JSON.parse(event.data);
                     const rawDelta: DeltaData | undefined =
                         parsed && typeof parsed === 'object' && 'delta' in parsed && typeof parsed.delta === 'object'
                             ? parsed.delta
                             : parsed;
                     if (rawDelta && Object.keys(rawDelta).length > 0) {
-                        this.applyRemoteDelta(new Delta(rawDelta), true);
+                        await this.applyRemoteDelta(new Delta(rawDelta), true);
+                    }
+                    if (isCurrentStream() && eventSeq !== undefined) {
+                        this._seq = eventSeq;
                     }
                 }
             }
         } finally {
+            if (!completed) {
+                await reader.cancel().catch(() => {});
+            }
             reader.releaseLock();
         }
     }
