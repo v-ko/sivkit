@@ -36,11 +36,205 @@ export function webSocketTransport(url: string, protocols?: string[]): SyncTrans
     return transport;
 }
 
+export const DEFAULT_DC_TEXT_CHUNK_SIZE = 16 * 1024;
+const DEFAULT_DC_HIGH_WATER_MARK = 256 * 1024;
+const DEFAULT_DC_LOW_WATER_MARK = 64 * 1024;
+const CHUNK_PREFIX = '\x1eS:';
+
+export interface DataChannelTextFramerOptions {
+    chunkSize?: number;
+    highWaterMark?: number;
+    lowWaterMark?: number;
+}
+
+export interface DataChannelTextSender {
+    send(data: string): void;
+    dispose(): void;
+}
+
+export interface DataChannelTextDeframer {
+    push(raw: string): void;
+    clear(): void;
+}
+
+function splitStringChunks(data: string, chunkSize: number): string[] {
+    const parts: string[] = [];
+    let offset = 0;
+    while (offset < data.length) {
+        let end = Math.min(offset + chunkSize, data.length);
+        // Never split a UTF-16 surrogate pair across SCTP messages.
+        if (end < data.length && end - offset > 1) {
+            const last = data.charCodeAt(end - 1);
+            if (last >= 0xd800 && last <= 0xdbff) {
+                end -= 1;
+            }
+        }
+        parts.push(data.slice(offset, end));
+        offset = end;
+    }
+    if (parts.length === 0) parts.push('');
+    return parts;
+}
+
+/**
+ * Sends arbitrarily large strings over an RTCDataChannel without hitting SCTP
+ * maxMessageSize limits (64-256 KiB across browsers). Short strings pass
+ * through verbatim; oversized strings are chunked with bufferedAmount
+ * backpressure while preserving strict FIFO message order.
+ */
+export function createDataChannelTextSender(
+    channel: RTCDataChannel,
+    opts: DataChannelTextFramerOptions = {},
+): DataChannelTextSender {
+    const chunkSize = Math.max(256, opts.chunkSize ?? DEFAULT_DC_TEXT_CHUNK_SIZE);
+    const highWaterMark = Math.max(chunkSize, opts.highWaterMark ?? DEFAULT_DC_HIGH_WATER_MARK);
+    const lowWaterMark = Math.min(highWaterMark, Math.max(0, opts.lowWaterMark ?? DEFAULT_DC_LOW_WATER_MARK));
+
+    const queue: string[] = [];
+    let head = 0;
+    let nextId = 0;
+    let disposed = false;
+
+    const drain = (fromEvent: boolean) => {
+        while (!disposed && head < queue.length) {
+            if (channel.readyState !== 'open') {
+                if (channel.readyState === 'closing' || channel.readyState === 'closed') {
+                    dispose();
+                }
+                return;
+            }
+            if ((channel.bufferedAmount ?? 0) > highWaterMark) {
+                try {
+                    channel.bufferedAmountLowThreshold = lowWaterMark;
+                } catch {
+                    // Some environments/mocks expose bufferedAmountLowThreshold read-only.
+                }
+                return;
+            }
+            const frame = queue[head++];
+            if (fromEvent) {
+                try {
+                    channel.send(frame);
+                } catch {
+                    dispose();
+                    return;
+                }
+            } else {
+                channel.send(frame);
+            }
+        }
+        if (head >= queue.length) {
+            queue.length = 0;
+            head = 0;
+        } else if (head >= 64 && head * 2 >= queue.length) {
+            queue.splice(0, head);
+            head = 0;
+        }
+    };
+
+    const onBufferedAmountLow = () => drain(true);
+    const onClose = () => dispose();
+
+    channel.addEventListener?.('bufferedamountlow', onBufferedAmountLow);
+    channel.addEventListener?.('close', onClose);
+
+    const dispose = () => {
+        if (disposed) return;
+        disposed = true;
+        queue.length = 0;
+        head = 0;
+        channel.removeEventListener?.('bufferedamountlow', onBufferedAmountLow);
+        channel.removeEventListener?.('close', onClose);
+    };
+
+    return {
+        send(data: string) {
+            if (disposed) return;
+            const needsFraming = data.length > chunkSize || data.startsWith(CHUNK_PREFIX);
+            if (!needsFraming && head >= queue.length && (channel.bufferedAmount ?? 0) <= highWaterMark) {
+                channel.send(data);
+                return;
+            }
+            if (!needsFraming) {
+                queue.push(data);
+            } else {
+                const id = (++nextId).toString(36);
+                const parts = splitStringChunks(data, chunkSize);
+                const total = parts.length;
+                for (let i = 0; i < total; i++) {
+                    queue.push(`${CHUNK_PREFIX}${id}:${i}/${total}:${parts[i]}`);
+                }
+            }
+            drain(false);
+        },
+        dispose,
+    };
+}
+
+/**
+ * Reassembles chunked text frames produced by `createDataChannelTextSender`,
+ * passing unframed strings through untouched.
+ */
+export function createDataChannelTextDeframer(
+    onMessage: (data: string) => void,
+): DataChannelTextDeframer {
+    const inFlight = new Map<string, { parts: string[]; received: number; total: number }>();
+
+    return {
+        push(raw: string) {
+            if (!raw.startsWith(CHUNK_PREFIX)) {
+                onMessage(raw);
+                return;
+            }
+            const idEnd = raw.indexOf(':', CHUNK_PREFIX.length);
+            if (idEnd <= CHUNK_PREFIX.length) return;
+            const slash = raw.indexOf('/', idEnd + 1);
+            if (slash <= idEnd + 1) return;
+            const payloadSep = raw.indexOf(':', slash + 1);
+            if (payloadSep <= slash + 1) return;
+
+            const id = raw.slice(CHUNK_PREFIX.length, idEnd);
+            const index = Number(raw.slice(idEnd + 1, slash));
+            const total = Number(raw.slice(slash + 1, payloadSep));
+            if (!Number.isInteger(index) || !Number.isInteger(total) || total < 1 || index < 0 || index >= total) {
+                return;
+            }
+            const payload = raw.slice(payloadSep + 1);
+            if (total === 1) {
+                onMessage(payload);
+                return;
+            }
+
+            let entry = inFlight.get(id);
+            if (!entry) {
+                entry = { parts: new Array<string>(total), received: 0, total };
+                inFlight.set(id, entry);
+            } else if (entry.total !== total) {
+                return;
+            }
+            if (entry.parts[index] === undefined) {
+                entry.parts[index] = payload;
+                entry.received += 1;
+            }
+            if (entry.received === entry.total) {
+                inFlight.delete(id);
+                onMessage(entry.parts.join(''));
+            }
+        },
+        clear() {
+            inFlight.clear();
+        },
+    };
+}
+
 export function dataChannelTransport(channel: RTCDataChannel): SyncTransport {
     let onOpenCb: (() => void) | null = null;
     let onCloseCb: ((code: number, reason: string) => void) | null = null;
     let openNotified = false;
     let closeNotified = false;
+
+    const sender = createDataChannelTextSender(channel);
+    const deframer = createDataChannelTextDeframer((data) => transport.onMessage?.(data));
 
     const notifyOpen = () => {
         if (openNotified || !onOpenCb || channel.readyState !== 'open') return;
@@ -48,6 +242,8 @@ export function dataChannelTransport(channel: RTCDataChannel): SyncTransport {
         onOpenCb();
     };
     const notifyClose = () => {
+        sender.dispose();
+        deframer.clear();
         if (closeNotified || !onCloseCb) return;
         closeNotified = true;
         onCloseCb(1000, '');
@@ -79,16 +275,18 @@ export function dataChannelTransport(channel: RTCDataChannel): SyncTransport {
             }
         },
         send(data: string) {
-            channel.send(data);
+            sender.send(data);
         },
         close() {
+            sender.dispose();
+            deframer.clear();
             channel.close();
         },
     };
 
     channel.onopen = notifyOpen;
     channel.onmessage = (event) =>
-        transport.onMessage?.(typeof event.data === 'string' ? event.data : String(event.data));
+        deframer.push(typeof event.data === 'string' ? event.data : String(event.data));
     channel.onerror = () => transport.onError?.();
     channel.onclose = notifyClose;
     return transport;
