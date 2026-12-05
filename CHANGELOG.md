@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.16.0 - 2026-11-28
+
+- Breaking (py/ts): Replaced string store origins with identity-compared runtime `Origin` tokens across stores, actions, and sync services (kept in-process across the Comlink worker boundary).
+- (py/ts) Implemented Jupiter-style centralized WebSocket OT with independent sequence spaces, receiver peel-and-replay rebase, Python single FIFO outbound framing/backpressure, and TS exponential-backoff auto-reconnect with wait-on-reconnect queueing; `StarletteSyncEndpoint` now supports multi-client authority sessions (`owns_origin`).
+- (py) Added `UnknownFieldBuffer` in `sivkit.libs.model`; (py/ts) skipped empty changes in `Delta`/`BaseStore`/`HashTree` and echoed `requestId` on `repoUpdate`.
+
 ## 0.15.0 - 2026-11-25
 
 - Breaking (ts): Added `AsyncStore` / `InMemoryAsyncStore` and replaced `StoreSyncServiceBase`, `RestSyncService`, and `WebSocketSyncService` with `SyncedStore`, `RestSyncedStore`, and `WebSocketSyncedStore` (`SyncRejectedError`, `SyncUnknownError`, `registerStorageComlinkErrorHandler`).
