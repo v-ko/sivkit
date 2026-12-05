@@ -6,7 +6,7 @@ jest.mock("strophe.js", () => ({
 }));
 
 import { PeerLink } from "./peerLink";
-import { parseExternalServices } from "./xmppSignaling";
+import { assertSecureServiceUrl, parseExternalServices } from "./xmppSignaling";
 
 const extDiscoRoot = (services: Record<string, string>[]) =>
     ({
@@ -15,6 +15,16 @@ const extDiscoRoot = (services: Record<string, string>[]) =>
                 ? services.map((attrs) => ({ getAttribute: (k: string) => attrs[k] ?? null }))
                 : [],
     }) as unknown as Element;
+
+describe("assertSecureServiceUrl", () => {
+    it("accepts wss:// and https:// and rejects cleartext ws:// or http://", () => {
+        expect(() => assertSecureServiceUrl("wss://xmpp.example.org/xmpp-websocket")).not.toThrow();
+        expect(() => assertSecureServiceUrl("https://xmpp.example.org/http-bind")).not.toThrow();
+        expect(() => assertSecureServiceUrl("ws://xmpp.example.org/xmpp-websocket")).toThrow(/wss:\/\//);
+        expect(() => assertSecureServiceUrl("http://xmpp.example.org/http-bind")).toThrow(/wss:\/\//);
+        expect(() => assertSecureServiceUrl("not a url")).toThrow(/Invalid/);
+    });
+});
 
 describe("parseExternalServices (XEP-0215)", () => {
     it("maps STUN/TURN entries, strips ?transport= on STUN, brackets IPv6, and skips non-ICE", () => {

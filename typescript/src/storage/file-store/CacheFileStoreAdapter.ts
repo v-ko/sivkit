@@ -8,8 +8,8 @@ export class CacheFileStoreAdapter implements FileStoreAdapter {
   private _cacheName: string;
   private _cache: Cache | null = null;
 
-  constructor(projectId: string) {
-    this._cacheName = `pamet-file-${projectId}`;
+  constructor(projectId: string, prefix: string = 'pamet-file') {
+    this._cacheName = `${prefix}-${projectId}`;
   }
 
   async init(): Promise<void> {

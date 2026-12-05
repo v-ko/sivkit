@@ -23,7 +23,22 @@ export type SignalingEvents = {
 const firstRetryDelay = 1000;
 const maxRetryDelay = 30_000;
 const EXTDISCO_NS = "urn:xmpp:extdisco:2";
+const HINTS_NS = "urn:xmpp:hints";
 const ICE_TYPES = new Set(["stun", "stuns", "turn", "turns"]);
+const REPLAY_WINDOW_MS = 2 * 60 * 1000;
+const MAX_SEEN_IVS = 512;
+
+export function assertSecureServiceUrl(service: string): void {
+  let parsed: URL;
+  try {
+    parsed = new URL(service);
+  } catch {
+    throw new Error(`Invalid XMPP service URL: ${service}`);
+  }
+  if (parsed.protocol !== "wss:" && parsed.protocol !== "https:") {
+    throw new Error(`XMPP service URL must use wss:// or https:// (got ${parsed.protocol})`);
+  }
+}
 
 // Parses a XEP-0215 <iq type='result'> or <services> element into RTCIceServer entries.
 export function parseExternalServices(root: Element): RTCIceServer[] {
@@ -66,6 +81,7 @@ export class XmppSignaling {
   private retryTimer?: ReturnType<typeof setTimeout>;
   private stopped = false;
   private authFailed = false;
+  private readonly seenIvs = new Map<string, number>();
 
   constructor(
     account: Account,
@@ -75,6 +91,7 @@ export class XmppSignaling {
     trust: TrustStore,
     events: SignalingEvents,
   ) {
+    assertSecureServiceUrl(account.service);
     this.connection = new Strophe.Connection(account.service);
     this.account = account;
     this.password = account.password;
@@ -95,7 +112,13 @@ export class XmppSignaling {
   sendEnvelope(envelope: Envelope): void {
     // Strophe would keep the message and send it before the next login.
     if (!this.connection.authenticated) return this.events.log("not sent: XMPP is offline");
-    this.connection.send($msg({ to: this.peerJid, type: "chat" }).c("body").t(JSON.stringify(envelope)));
+    this.connection.send(
+      $msg({ to: this.peerJid, type: "chat" })
+        .c("body")
+        .t(JSON.stringify(envelope))
+        .up()
+        .c("no-store", { xmlns: HINTS_NS }),
+    );
   }
 
   // XEP-0077: the server sets a new password for the logged-in account. Later logins use it.
@@ -225,6 +248,21 @@ export class XmppSignaling {
     this.events.onStatus?.("reconnecting");
   }
 
+  private markSeenIv(senderKey: string, iv: string): boolean {
+    const now = Date.now();
+    for (const [k, ts] of this.seenIvs) {
+      if (now - ts > REPLAY_WINDOW_MS) this.seenIvs.delete(k);
+    }
+    const key = `${senderKey}:${iv}`;
+    if (this.seenIvs.has(key)) return false;
+    if (this.seenIvs.size >= MAX_SEEN_IVS) {
+      const oldest = this.seenIvs.keys().next().value;
+      if (oldest !== undefined) this.seenIvs.delete(oldest);
+    }
+    this.seenIvs.set(key, now);
+    return true;
+  }
+
   private async receive(text: string): Promise<void> {
     const envelope = JSON.parse(text) as Envelope;
     const device = await this.trust.get(envelope.from);
@@ -234,6 +272,9 @@ export class XmppSignaling {
     }
     const message = await unseal(await this.identity.sharedKey(device.publicKey), envelope.sealed);
     if (message === null) return this.events.log(`ignored a message from ${device.name}: bad or too old`);
+    if (!this.markSeenIv(device.publicKey, envelope.sealed.iv)) {
+      return this.events.log(`ignored a replayed message from ${device.name}`);
+    }
     // The app can stop the signaling and remove the device while the message decrypts.
     if (this.stopped) return;
     const seen = { ...device, lastSeen: new Date().toISOString() };
