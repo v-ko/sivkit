@@ -1,10 +1,10 @@
-"""Compare the Python and TypeScript parity outputs.
+"""Compare the Python, TypeScript, and Kotlin parity outputs.
 
-Code points that either runtime's Unicode data doesn't assign are skipped.
+Code points that any runtime's Unicode data doesn't assign are skipped.
 Any other difference fails.
 
 Usage:
-    python compare.py inputs.json py.txt ts.txt
+    python compare.py inputs.json py.txt ts.txt [kt.txt ...]
 """
 
 import json
@@ -16,30 +16,52 @@ MAX_SHOWN = 20
 
 def main():
     inputs = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-    py_lines = Path(sys.argv[2]).read_text(encoding="utf-8").splitlines()
-    ts_lines = Path(sys.argv[3]).read_text(encoding="utf-8").splitlines()
-    if len(py_lines) != len(ts_lines):
-        print(f"FAIL: {len(py_lines)} Python lines, {len(ts_lines)} TypeScript lines")
+    tracks = []
+    for path_arg in sys.argv[2:]:
+        p = Path(path_arg)
+        tracks.append((p.stem, p.read_text(encoding="utf-8").splitlines()))
+
+    if len(tracks) < 2:
+        print("FAIL: need at least two parity output files")
+        sys.exit(1)
+
+    expected_total = 0x110000 + len(inputs)
+    counts = {name: len(lines) for name, lines in tracks}
+    if any(n != expected_total for n in counts.values()):
+        summary = ", ".join(f"{name}={n}" for name, n in counts.items())
+        print(f"FAIL: line count mismatch (expected {expected_total}; got {summary})")
         sys.exit(1)
 
     skipped = 0
     failures = []
-    for py, ts in zip(py_lines, ts_lines):
-        if py == ts:
+    for i in range(expected_total):
+        expected_label = f"U+{i:04X}" if i < 0x110000 else str(i - 0x110000)
+        vals = [lines[i] for _, lines in tracks]
+        labels = [v.split("\t", 1)[0] for v in vals]
+        if any(lbl != expected_label for lbl in labels):
+            failures.append(
+                (expected_label, [(name, lines[i]) for name, lines in tracks])
+            )
             continue
-        label = py.split("\t", 1)[0]
-        if label.startswith("U+"):
-            if py.endswith("\tunassigned") or ts.endswith("\tunassigned"):
+        if len(set(vals)) == 1:
+            continue
+        if i < 0x110000:
+            assigned_vals = [v for v in vals if not v.endswith("\tunassigned")]
+            if len(assigned_vals) < len(vals):
                 skipped += 1
-                continue
-        else:
-            label = repr(inputs[int(label)])
-        failures.append((label, py, ts))
+                # Still compare all tracks that DO assign this code point!
+                if len(set(assigned_vals)) <= 1:
+                    continue
+        label = expected_label if i < 0x110000 else repr(inputs[i - 0x110000])
+        failures.append((label, [(name, lines[i]) for name, lines in tracks]))
 
-    print(f"{len(py_lines)} lines compared")
-    print(f"{skipped} code points skipped: unassigned in one runtime")
-    for label, py, ts in failures[:MAX_SHOWN]:
-        print(f"{label}\n  py: {py}\n  ts: {ts}")
+    names = ", ".join(name for name, _ in tracks)
+    print(f"{expected_total} lines compared across [{names}]")
+    print(f"{skipped} code points skipped: unassigned in at least one runtime")
+    for label, entries in failures[:MAX_SHOWN]:
+        print(label)
+        for name, line in entries:
+            print(f"  {name}: {line}")
     if failures:
         print(f"FAIL: {len(failures)} differences")
         sys.exit(1)

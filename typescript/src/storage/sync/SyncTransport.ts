@@ -39,6 +39,9 @@ export function webSocketTransport(url: string, protocols?: string[]): SyncTrans
 export const DEFAULT_DC_TEXT_CHUNK_SIZE = 16 * 1024;
 const DEFAULT_DC_HIGH_WATER_MARK = 256 * 1024;
 const DEFAULT_DC_LOW_WATER_MARK = 64 * 1024;
+const DEFAULT_MAX_CHUNKS_PER_MESSAGE = 4096;
+const DEFAULT_MAX_ASSEMBLED_CHARS = 64 * 1024 * 1024;
+const DEFAULT_MAX_IN_FLIGHT_MESSAGES = 32;
 const CHUNK_PREFIX = '\x1eS:';
 
 export interface DataChannelTextFramerOptions {
@@ -173,12 +176,22 @@ export function createDataChannelTextSender(
 
 /**
  * Reassembles chunked text frames produced by `createDataChannelTextSender`,
- * passing unframed strings through untouched.
+ * passing unframed strings through untouched. Enforces chunk-count, assembled-size,
+ * and concurrent-assembly bounds to prevent peer-controlled heap exhaustion.
  */
 export function createDataChannelTextDeframer(
     onMessage: (data: string) => void,
+    limits: {
+        maxChunksPerMessage?: number;
+        maxAssembledChars?: number;
+        maxInFlightMessages?: number;
+    } = {},
 ): DataChannelTextDeframer {
-    const inFlight = new Map<string, { parts: string[]; received: number; total: number }>();
+    const maxChunks = limits.maxChunksPerMessage ?? DEFAULT_MAX_CHUNKS_PER_MESSAGE;
+    const maxChars = limits.maxAssembledChars ?? DEFAULT_MAX_ASSEMBLED_CHARS;
+    const maxInFlight = limits.maxInFlightMessages ?? DEFAULT_MAX_IN_FLIGHT_MESSAGES;
+
+    const inFlight = new Map<string, { parts: Map<number, string>; totalChars: number; total: number }>();
 
     return {
         push(raw: string) {
@@ -196,10 +209,18 @@ export function createDataChannelTextDeframer(
             const id = raw.slice(CHUNK_PREFIX.length, idEnd);
             const index = Number(raw.slice(idEnd + 1, slash));
             const total = Number(raw.slice(slash + 1, payloadSep));
-            if (!Number.isInteger(index) || !Number.isInteger(total) || total < 1 || index < 0 || index >= total) {
+            if (
+                !Number.isInteger(index) ||
+                !Number.isInteger(total) ||
+                total < 1 ||
+                total > maxChunks ||
+                index < 0 ||
+                index >= total
+            ) {
                 return;
             }
             const payload = raw.slice(payloadSep + 1);
+            if (payload.length > maxChars) return;
             if (total === 1) {
                 onMessage(payload);
                 return;
@@ -207,18 +228,34 @@ export function createDataChannelTextDeframer(
 
             let entry = inFlight.get(id);
             if (!entry) {
-                entry = { parts: new Array<string>(total), received: 0, total };
+                while (inFlight.size >= maxInFlight) {
+                    const oldest = inFlight.keys().next().value;
+                    if (oldest === undefined) break;
+                    inFlight.delete(oldest);
+                }
+                entry = { parts: new Map(), totalChars: 0, total };
                 inFlight.set(id, entry);
             } else if (entry.total !== total) {
+                inFlight.delete(id);
                 return;
             }
-            if (entry.parts[index] === undefined) {
-                entry.parts[index] = payload;
-                entry.received += 1;
+            if (!entry.parts.has(index)) {
+                if (entry.totalChars + payload.length > maxChars) {
+                    inFlight.delete(id);
+                    return;
+                }
+                entry.parts.set(index, payload);
+                entry.totalChars += payload.length;
             }
-            if (entry.received === entry.total) {
+            if (entry.parts.size === entry.total) {
                 inFlight.delete(id);
-                onMessage(entry.parts.join(''));
+                const ordered: string[] = [];
+                for (let i = 0; i < entry.total; i++) {
+                    const part = entry.parts.get(i);
+                    if (part === undefined) return;
+                    ordered.push(part);
+                }
+                onMessage(ordered.join(''));
             }
         },
         clear() {

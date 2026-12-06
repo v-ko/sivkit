@@ -1,0 +1,178 @@
+{
+  "transform_cases": [
+    {
+      "name": "disjoint-entities",
+      "client_delta": {
+        "n1": ["n1", {"title": "old"}, {"title": "new"}]
+      },
+      "server_deltas": [
+        {"n2": ["n2", {"title": "a"}, {"title": "b"}]}
+      ],
+      "expected": {
+        "n1": ["n1", {"title": "old"}, {"title": "new"}]
+      }
+    },
+    {
+      "name": "disjoint-and-overlapping-fields",
+      "client_delta": {
+        "n1": ["n1", {"title": "old", "body": "b0", "tags": ["a"]}, {"title": "client-title", "body": "b1", "tags": ["a", "b"]}]
+      },
+      "server_deltas": [
+        {"n1": ["n1", {"title": "old"}, {"title": "server-title"}]}
+      ],
+      "expected": {
+        "n1": ["n1", {"body": "b0", "tags": ["a"]}, {"body": "b1", "tags": ["a", "b"]}]
+      }
+    },
+    {
+      "name": "server-removes-field-and-adds-field",
+      "client_delta": {
+        "n1": ["n1", {"a": 1, "keep": "k0"}, {"a": 2, "added": "client", "keep": "k1"}]
+      },
+      "server_deltas": [
+        {"n1": ["n1", {"a": 1}, {}]},
+        {"n1": ["n1", {}, {"added": "server"}]}
+      ],
+      "expected": {
+        "n1": ["n1", {"keep": "k0"}, {"keep": "k1"}]
+      }
+    },
+    {
+      "name": "entity-existence-collisions-server-wins",
+      "client_delta": {
+        "del_me": ["del_me", {"name": "x"}, {"name": "y"}],
+        "upd_me": ["upd_me", {"id": "upd_me", "parent_id": "", "type_name": "TestPage", "name": "x"}, {}],
+        "dup": ["dup", {}, {"id": "dup", "parent_id": "", "type_name": "TestPage", "name": "client"}],
+        "survivor": ["survivor", {"name": "s0"}, {"name": "s1"}]
+      },
+      "server_deltas": [
+        {
+          "del_me": ["del_me", {"id": "del_me", "parent_id": "", "type_name": "TestPage", "name": "x"}, {}],
+          "upd_me": ["upd_me", {"name": "x"}, {"name": "z"}],
+          "dup": ["dup", {}, {"id": "dup", "parent_id": "", "type_name": "TestPage", "name": "server"}]
+        }
+      ],
+      "expected": {
+        "survivor": ["survivor", {"name": "s0"}, {"name": "s1"}]
+      }
+    },
+    {
+      "name": "custom-op-passthrough-vs-at-in-entity-id",
+      "client_delta": {
+        "m1@text_append": ["m1", {}, {"chunk": " world"}],
+        "user@host": ["user@host", {"name": "a", "bio": "b0"}, {"name": "client", "bio": "b1"}]
+      },
+      "server_deltas": [
+        {
+          "m1": ["m1", {"text": "h"}, {"text": "hello"}],
+          "user@host": ["user@host", {"name": "a"}, {"name": "server"}]
+        }
+      ],
+      "expected": {
+        "m1@text_append": ["m1", {}, {"chunk": " world"}],
+        "user@host": ["user@host", {"bio": "b0"}, {"bio": "b1"}]
+      }
+    }
+  ],
+  "session_cases": [
+    {
+      "name": "concurrent-field-conflict-and-rebase",
+      "initial_entities": [
+        {"id": "p1", "parent_id": "", "type_name": "TestPage", "name": "initial", "extra": "e0", "note": null},
+        {"id": "p2", "parent_id": "", "type_name": "TestPage", "name": "second", "extra": "", "note": null}
+      ],
+      "steps": [
+        {
+          "op": "authority_edit",
+          "delta": {"p1": ["p1", {"name": "initial"}, {"name": "server-v1"}]}
+        },
+        {
+          "op": "receiver_edit",
+          "delta": {"p1": ["p1", {"name": "initial", "extra": "e0"}, {"name": "client-v1", "extra": "client-extra"}]}
+        },
+        {
+          "op": "receiver_edit",
+          "delta": {"p2": ["p2", {"name": "second"}, {"name": "client-p2"}]}
+        },
+        {
+          "op": "authority_edit",
+          "delta": {"p1": ["p1", {"name": "server-v1"}, {"name": "server-v2"}]}
+        },
+        {"op": "deliver_to_receiver", "count": 1},
+        {"op": "deliver_to_authority", "count": 2},
+        {"op": "deliver_to_receiver", "count": 10},
+        {"op": "deliver_to_authority", "count": 10}
+      ],
+      "expected_entities": [
+        {"id": "p1", "parent_id": "", "type_name": "TestPage", "name": "server-v2", "extra": "client-extra", "note": null},
+        {"id": "p2", "parent_id": "", "type_name": "TestPage", "name": "client-p2", "extra": "", "note": null}
+      ]
+    },
+    {
+      "name": "server-delete-cancels-inflight-client-update",
+      "initial_entities": [
+        {"id": "p1", "parent_id": "", "type_name": "TestPage", "name": "alive", "extra": "", "note": null},
+        {"id": "p2", "parent_id": "", "type_name": "TestPage", "name": "keep", "extra": "", "note": null}
+      ],
+      "steps": [
+        {
+          "op": "authority_edit",
+          "delta": {"p1": ["p1", {"id": "p1", "parent_id": "", "type_name": "TestPage", "name": "alive", "extra": "", "note": null}, {}]}
+        },
+        {
+          "op": "receiver_edit",
+          "delta": {
+            "p1": ["p1", {"name": "alive"}, {"name": "edited-by-client"}],
+            "p2": ["p2", {"name": "keep"}, {"name": "updated-keep"}]
+          }
+        },
+        {"op": "deliver_to_receiver", "count": 10},
+        {"op": "deliver_to_authority", "count": 10},
+        {"op": "deliver_to_receiver", "count": 10}
+      ],
+      "expected_entities": [
+        {"id": "p2", "parent_id": "", "type_name": "TestPage", "name": "updated-keep", "extra": "", "note": null}
+      ]
+    },
+    {
+      "name": "null-and-concurrent-disjoint-update-under-ot",
+      "initial_entities": [
+        {"id": "p1", "parent_id": "", "type_name": "TestPage", "name": "v0", "extra": "", "note": "n0"}
+      ],
+      "steps": [
+        {
+          "op": "authority_edit",
+          "delta": {"p1": ["p1", {"note": "n0"}, {"note": null}]}
+        },
+        {
+          "op": "receiver_edit",
+          "delta": {"p1": ["p1", {"note": "n0", "name": "v0"}, {"note": "client-note", "name": "v1"}]}
+        },
+        {"op": "deliver_to_authority", "count": 10},
+        {"op": "deliver_to_receiver", "count": 10},
+        {"op": "deliver_to_authority", "count": 10}
+      ],
+      "expected_entities": [
+        {"id": "p1", "parent_id": "", "type_name": "TestPage", "name": "v1", "extra": "", "note": null}
+      ]
+    }
+  ],
+  "framing_cases": [
+    {
+      "name": "short-json-passthrough",
+      "chunk_size": 256,
+      "payload": "{\"type\":\"ack\",\"seq\":1}"
+    },
+    {
+      "name": "oversized-with-emoji-on-boundary",
+      "chunk_size": 256,
+      "repeat_prefix_len": 255,
+      "suffix": "🚀🌍-tail-payload-with-unicode-привет"
+    },
+    {
+      "name": "literal-chunk-prefix",
+      "chunk_size": 256,
+      "payload": "\u001eS:literal-content:0/1:hello"
+    }
+  ]
+}
