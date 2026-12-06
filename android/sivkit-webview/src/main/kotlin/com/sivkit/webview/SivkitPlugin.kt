@@ -52,6 +52,7 @@ class SivkitCall(
 interface SivkitHost {
     val activity: ComponentActivity
     val context: Context
+    val isBridgeReady: Boolean
     fun emit(plugin: String, event: String, data: Map<String, Any?> = emptyMap())
     fun hasPermission(permission: String): Boolean
     fun requestPermissions(permissions: Array<String>, callback: (Map<String, Boolean>) -> Unit)

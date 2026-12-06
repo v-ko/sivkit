@@ -69,13 +69,29 @@ class SivkitCoreTest {
         tree.updateRootHash()
         assertEquals(HashTree.buildHashTree(InMemoryStore()).rootHash(), tree.rootHash())
 
-        // Bounded deframer drops oversized chunk advertisements without allocating.
+        // Bounded deframer rejects absurd chunk count / mismatch, notifies onError, and suppresses zombie retries.
         val got = ArrayList<String>()
-        val deframer = DataChannelTextDeframer(maxChunksPerMessage = 4, maxAssembledChars = 64, maxInFlightMessages = 2) {
+        val errors = ArrayList<String>()
+        val deframer = DataChannelTextDeframer(
+            maxChunksPerMessage = 4,
+            maxAssembledChars = 64,
+            maxInFlightMessages = 2,
+            onError = { errors.add(it) },
+        ) {
             got.add(it)
         }
         deframer.push("\u001ES:evil:0/2147483647:boom")
+        deframer.push("\u001ES:m1:0/2:aaa")
+        deframer.push("\u001ES:m1:1/3:bbb")
+        deframer.push("\u001ES:m1:0/1:ccc")
+        deframer.push("\u001ES:m2:0/2:ddd")
+        deframer.push("\u001ES:m2:0/1:eee")
         assertTrue(got.isEmpty())
+        assertEquals(3, errors.size)
+        // Sender enforces matching bounds.
+        assertThrows(IllegalArgumentException::class.java) {
+            SyncEngine.frameText("x".repeat(900), messageId = "big", chunkSize = 256, maxChunksPerMessage = 3)
+        }
 
         // Contextual Final_Sigma matches Python/Node.
         assertEquals("aς-a", PortablePath.canonicalKey("AΣ-A"))

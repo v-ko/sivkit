@@ -144,4 +144,47 @@ describe('SyncTransport RTCDataChannel text chunking', () => {
         ta.close();
         tb.close();
     });
+
+    test('sender rejects oversized messages and deframer reports malformed/mismatched frames without zombie entries', () => {
+        const a = new FakeDataChannel();
+        const sender = createDataChannelTextSender(a as unknown as RTCDataChannel, {
+            chunkSize: 256,
+            maxChunksPerMessage: 3,
+            maxAssembledChars: 1000,
+        });
+        // Exceeds maxChunksPerMessage (4 chunks > 3) before enqueueing any frames.
+        expect(() => sender.send('x'.repeat(900))).toThrow(RangeError);
+        // Exceeds maxAssembledChars (1001 > 1000).
+        expect(() => sender.send('x'.repeat(1001))).toThrow(RangeError);
+        expect(a.sentFrames).toEqual([]);
+        sender.dispose();
+
+        const got: string[] = [];
+        const errors: string[] = [];
+        const deframer = createDataChannelTextDeframer(
+            (msg) => got.push(msg),
+            {
+                maxChunksPerMessage: 4,
+                maxAssembledChars: 100,
+                maxInFlightMessages: 2,
+                onError: (reason) => errors.push(reason),
+            },
+        );
+        // Chunk total mismatch aborts id 'm1', and late chunks for 'm1' are ignored (no zombie resurrection).
+        deframer.push('\x1eS:m1:0/2:aaa');
+        deframer.push('\x1eS:m1:1/3:bbb');
+        deframer.push('\x1eS:m1:0/1:ccc');
+        // Conflicting single-frame (total=1) on an active multipart id must also abort instead of delivering.
+        deframer.push('\x1eS:m2:0/2:ddd');
+        deframer.push('\x1eS:m2:0/1:eee');
+        expect(got).toEqual([]);
+        expect(errors.length).toBe(2);
+        expect(errors[0]).toContain('mismatch');
+        expect(errors[1]).toContain('mismatch');
+
+        // Healthy message still reassembles cleanly after an aborted peer message.
+        deframer.push('\x1eS:ok:0/2:hel');
+        deframer.push('\x1eS:ok:1/2:lo');
+        expect(got).toEqual(['hello']);
+    });
 });

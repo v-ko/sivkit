@@ -94,7 +94,12 @@ object SyncEngine {
         data: String,
         messageId: String,
         chunkSize: Int = DEFAULT_DC_TEXT_CHUNK_SIZE,
+        maxChunksPerMessage: Int = MAX_CHUNKS_PER_MESSAGE,
+        maxAssembledChars: Int = MAX_ASSEMBLED_CHARS,
     ): List<String> {
+        require(data.length <= maxAssembledChars) {
+            "Message length ${data.length} exceeds maxAssembledChars ($maxAssembledChars)"
+        }
         val safeChunk = maxOf(256, chunkSize)
         if (data.length <= safeChunk && !data.startsWith(CHUNK_PREFIX)) {
             return listOf(data)
@@ -114,6 +119,9 @@ object SyncEngine {
         }
         if (parts.isEmpty()) parts.add("")
         val total = parts.size
+        require(total <= maxChunksPerMessage) {
+            "Message requires $total chunks at chunkSize=$safeChunk, exceeding maxChunksPerMessage ($maxChunksPerMessage)"
+        }
         return parts.mapIndexed { idx, payload ->
             "$CHUNK_PREFIX$messageId:$idx/$total:$payload"
         }
@@ -147,6 +155,7 @@ class DataChannelTextDeframer(
     private val maxChunksPerMessage: Int = SyncEngine.MAX_CHUNKS_PER_MESSAGE,
     private val maxAssembledChars: Int = SyncEngine.MAX_ASSEMBLED_CHARS,
     private val maxInFlightMessages: Int = SyncEngine.MAX_IN_FLIGHT_MESSAGES,
+    private val onError: ((String) -> Unit)? = null,
     private val onMessage: (String) -> Unit,
 ) {
     private class Entry(val total: Int) {
@@ -154,49 +163,87 @@ class DataChannelTextDeframer(
         var totalChars: Int = 0
     }
 
+    private val maxAbortedIds = maxOf(maxInFlightMessages * 2, 16)
     private val inFlight = LinkedHashMap<String, Entry>()
+    private val abortedIds = LinkedHashSet<String>()
+
+    private fun markAborted(id: String, reason: String) {
+        inFlight.remove(id)
+        if (abortedIds.size >= maxAbortedIds) {
+            val oldest = abortedIds.firstOrNull()
+            if (oldest != null) abortedIds.remove(oldest)
+        }
+        abortedIds.add(id)
+        onError?.invoke(reason)
+    }
 
     fun push(raw: String) {
         val prefix = SyncEngine.CHUNK_PREFIX
         if (!raw.startsWith(prefix)) {
+            if (raw.length > maxAssembledChars) {
+                onError?.invoke("Unframed message length ${raw.length} exceeds maxAssembledChars ($maxAssembledChars)")
+                return
+            }
             onMessage(raw)
             return
         }
         val idEnd = raw.indexOf(':', prefix.length)
-        if (idEnd <= prefix.length) return
+        if (idEnd <= prefix.length) {
+            onError?.invoke("Malformed chunk header: missing message id")
+            return
+        }
         val slash = raw.indexOf('/', idEnd + 1)
-        if (slash <= idEnd + 1) return
+        if (slash <= idEnd + 1) {
+            onError?.invoke("Malformed chunk header: missing chunk index/total separator")
+            return
+        }
         val payloadSep = raw.indexOf(':', slash + 1)
-        if (payloadSep <= slash + 1) return
+        if (payloadSep <= slash + 1) {
+            onError?.invoke("Malformed chunk header: missing payload separator")
+            return
+        }
 
         val id = raw.substring(prefix.length, idEnd)
-        val index = raw.substring(idEnd + 1, slash).toIntOrNull() ?: return
-        val total = raw.substring(slash + 1, payloadSep).toIntOrNull() ?: return
-        if (total < 1 || total > maxChunksPerMessage || index < 0 || index >= total) return
+        if (abortedIds.contains(id)) return
+
+        val index = raw.substring(idEnd + 1, slash).toIntOrNull()
+        val total = raw.substring(slash + 1, payloadSep).toIntOrNull()
+        if (index == null || total == null || total < 1 || total > maxChunksPerMessage || index < 0 || index >= total) {
+            markAborted(id, "Invalid chunk header ($index/$total, maxChunks=$maxChunksPerMessage)")
+            return
+        }
 
         val payload = raw.substring(payloadSep + 1)
-        if (payload.length > maxAssembledChars) return
-        if (total == 1) {
-            onMessage(payload)
+        if (payload.length > maxAssembledChars) {
+            markAborted(id, "Chunk payload length ${payload.length} exceeds maxAssembledChars ($maxAssembledChars)")
             return
         }
 
         var entry = inFlight[id]
+        if (total == 1) {
+            if (entry != null) {
+                markAborted(id, "Chunk total mismatch for message '$id': expected ${entry.total}, got 1")
+                return
+            }
+            onMessage(payload)
+            return
+        }
         if (entry == null) {
             while (inFlight.size >= maxInFlightMessages) {
                 val oldestKey = inFlight.keys.firstOrNull() ?: break
                 inFlight.remove(oldestKey)
+                onError?.invoke("Evicted incomplete in-flight message '$oldestKey' (maxInFlight=$maxInFlightMessages)")
             }
             entry = Entry(total)
             inFlight[id] = entry
         } else if (entry.total != total) {
-            inFlight.remove(id)
+            markAborted(id, "Chunk total mismatch for message '$id': expected ${entry.total}, got $total")
             return
         }
 
         if (!entry.parts.containsKey(index)) {
             if (entry.totalChars + payload.length > maxAssembledChars) {
-                inFlight.remove(id)
+                markAborted(id, "Assembled message '$id' exceeds maxAssembledChars ($maxAssembledChars)")
                 return
             }
             entry.parts[index] = payload
@@ -215,6 +262,7 @@ class DataChannelTextDeframer(
 
     fun clear() {
         inFlight.clear()
+        abortedIds.clear()
     }
 }
 

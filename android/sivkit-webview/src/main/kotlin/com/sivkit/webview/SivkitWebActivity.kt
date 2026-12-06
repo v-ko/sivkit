@@ -70,6 +70,9 @@ abstract class SivkitWebActivity : AppCompatActivity(), SivkitHost {
     override val context: Context
         get() = applicationContext
 
+    override val isBridgeReady: Boolean
+        get() = ::bridge.isInitialized && bridge.isReady
+
     protected lateinit var webView: WebView
         private set
 
@@ -99,6 +102,7 @@ abstract class SivkitWebActivity : AppCompatActivity(), SivkitHost {
 
     private var lastInsetsCss: String = ""
     private var destroyed: Boolean = false
+    private var webViewDestroyed: Boolean = false
 
     /** Override in subclasses to attach app-specific [SivkitPlugin]s. */
     protected open fun createPlugins(): List<SivkitPlugin> = emptyList()
@@ -240,6 +244,10 @@ abstract class SivkitWebActivity : AppCompatActivity(), SivkitHost {
         enqueuePermissions(permissions, tag = null, callback = callback)
     }
 
+    override fun runOnUiThread(block: () -> Unit) {
+        super.runOnUiThread(block)
+    }
+
     private fun enqueuePermissions(
         permissions: Array<String>,
         tag: Any?,
@@ -309,7 +317,7 @@ abstract class SivkitWebActivity : AppCompatActivity(), SivkitHost {
                 })();
             """.trimIndent()
             lastInsetsCss = css
-            if (!destroyed) webView.evaluateJavascript(css, null)
+            if (!destroyed && !webViewDestroyed) webView.evaluateJavascript(css, null)
             windowInsets
         }
     }
@@ -353,7 +361,11 @@ abstract class SivkitWebActivity : AppCompatActivity(), SivkitHost {
                     return false
                 }
                 val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: ""
-                if (request.isForMainFrame && request.hasGesture() && (scheme == "https" || scheme == "http")) {
+                if (
+                    request.isForMainFrame &&
+                    request.hasGesture() &&
+                    (scheme == "https" || scheme == "http" || scheme == "mailto")
+                ) {
                     try {
                         startActivity(Intent(Intent.ACTION_VIEW, uri))
                     } catch (e: ActivityNotFoundException) {
@@ -605,7 +617,8 @@ abstract class SivkitWebActivity : AppCompatActivity(), SivkitHost {
     }
 
     private fun destroyWebViewSafely() {
-        if (!::webView.isInitialized) return
+        if (!::webView.isInitialized || webViewDestroyed) return
+        webViewDestroyed = true
         try {
             (webView.parent as? ViewGroup)?.removeView(webView)
             webView.stopLoading()

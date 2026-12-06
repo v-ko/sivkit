@@ -48,6 +48,15 @@ export interface DataChannelTextFramerOptions {
     chunkSize?: number;
     highWaterMark?: number;
     lowWaterMark?: number;
+    maxChunksPerMessage?: number;
+    maxAssembledChars?: number;
+}
+
+export interface DataChannelTextDeframerOptions {
+    maxChunksPerMessage?: number;
+    maxAssembledChars?: number;
+    maxInFlightMessages?: number;
+    onError?: (reason: string) => void;
 }
 
 export interface DataChannelTextSender {
@@ -92,6 +101,8 @@ export function createDataChannelTextSender(
     const chunkSize = Math.max(256, opts.chunkSize ?? DEFAULT_DC_TEXT_CHUNK_SIZE);
     const highWaterMark = Math.max(chunkSize, opts.highWaterMark ?? DEFAULT_DC_HIGH_WATER_MARK);
     const lowWaterMark = Math.min(highWaterMark, Math.max(0, opts.lowWaterMark ?? DEFAULT_DC_LOW_WATER_MARK));
+    const maxChunks = opts.maxChunksPerMessage ?? DEFAULT_MAX_CHUNKS_PER_MESSAGE;
+    const maxChars = opts.maxAssembledChars ?? DEFAULT_MAX_ASSEMBLED_CHARS;
 
     const queue: string[] = [];
     let head = 0;
@@ -153,6 +164,11 @@ export function createDataChannelTextSender(
     return {
         send(data: string) {
             if (disposed) return;
+            if (data.length > maxChars) {
+                throw new RangeError(
+                    `Message length ${data.length} exceeds maxAssembledChars (${maxChars})`,
+                );
+            }
             const needsFraming = data.length > chunkSize || data.startsWith(CHUNK_PREFIX);
             if (!needsFraming && head >= queue.length && (channel.bufferedAmount ?? 0) <= highWaterMark) {
                 channel.send(data);
@@ -161,9 +177,14 @@ export function createDataChannelTextSender(
             if (!needsFraming) {
                 queue.push(data);
             } else {
-                const id = (++nextId).toString(36);
                 const parts = splitStringChunks(data, chunkSize);
                 const total = parts.length;
+                if (total > maxChunks) {
+                    throw new RangeError(
+                        `Message requires ${total} chunks at chunkSize=${chunkSize}, exceeding maxChunksPerMessage (${maxChunks})`,
+                    );
+                }
+                const id = (++nextId).toString(36);
                 for (let i = 0; i < total; i++) {
                     queue.push(`${CHUNK_PREFIX}${id}:${i}/${total}:${parts[i]}`);
                 }
@@ -181,32 +202,56 @@ export function createDataChannelTextSender(
  */
 export function createDataChannelTextDeframer(
     onMessage: (data: string) => void,
-    limits: {
-        maxChunksPerMessage?: number;
-        maxAssembledChars?: number;
-        maxInFlightMessages?: number;
-    } = {},
+    limits: DataChannelTextDeframerOptions = {},
 ): DataChannelTextDeframer {
     const maxChunks = limits.maxChunksPerMessage ?? DEFAULT_MAX_CHUNKS_PER_MESSAGE;
     const maxChars = limits.maxAssembledChars ?? DEFAULT_MAX_ASSEMBLED_CHARS;
     const maxInFlight = limits.maxInFlightMessages ?? DEFAULT_MAX_IN_FLIGHT_MESSAGES;
+    const onError = limits.onError;
+    const maxAbortedIds = Math.max(maxInFlight * 2, 16);
 
     const inFlight = new Map<string, { parts: Map<number, string>; totalChars: number; total: number }>();
+    const abortedIds = new Set<string>();
+
+    const markAborted = (id: string, reason: string) => {
+        inFlight.delete(id);
+        if (abortedIds.size >= maxAbortedIds) {
+            const oldest = abortedIds.values().next().value;
+            if (oldest !== undefined) abortedIds.delete(oldest);
+        }
+        abortedIds.add(id);
+        onError?.(reason);
+    };
 
     return {
         push(raw: string) {
             if (!raw.startsWith(CHUNK_PREFIX)) {
+                if (raw.length > maxChars) {
+                    onError?.(`Unframed message length ${raw.length} exceeds maxAssembledChars (${maxChars})`);
+                    return;
+                }
                 onMessage(raw);
                 return;
             }
             const idEnd = raw.indexOf(':', CHUNK_PREFIX.length);
-            if (idEnd <= CHUNK_PREFIX.length) return;
+            if (idEnd <= CHUNK_PREFIX.length) {
+                onError?.('Malformed chunk header: missing message id');
+                return;
+            }
             const slash = raw.indexOf('/', idEnd + 1);
-            if (slash <= idEnd + 1) return;
+            if (slash <= idEnd + 1) {
+                onError?.('Malformed chunk header: missing chunk index/total separator');
+                return;
+            }
             const payloadSep = raw.indexOf(':', slash + 1);
-            if (payloadSep <= slash + 1) return;
+            if (payloadSep <= slash + 1) {
+                onError?.('Malformed chunk header: missing payload separator');
+                return;
+            }
 
             const id = raw.slice(CHUNK_PREFIX.length, idEnd);
+            if (abortedIds.has(id)) return;
+
             const index = Number(raw.slice(idEnd + 1, slash));
             const total = Number(raw.slice(slash + 1, payloadSep));
             if (
@@ -217,31 +262,40 @@ export function createDataChannelTextDeframer(
                 index < 0 ||
                 index >= total
             ) {
+                markAborted(id, `Invalid chunk header (${index}/${total}, maxChunks=${maxChunks})`);
                 return;
             }
             const payload = raw.slice(payloadSep + 1);
-            if (payload.length > maxChars) return;
-            if (total === 1) {
-                onMessage(payload);
+            if (payload.length > maxChars) {
+                markAborted(id, `Chunk payload length ${payload.length} exceeds maxAssembledChars (${maxChars})`);
                 return;
             }
 
             let entry = inFlight.get(id);
+            if (total === 1) {
+                if (entry) {
+                    markAborted(id, `Chunk total mismatch for message '${id}': expected ${entry.total}, got 1`);
+                    return;
+                }
+                onMessage(payload);
+                return;
+            }
             if (!entry) {
                 while (inFlight.size >= maxInFlight) {
                     const oldest = inFlight.keys().next().value;
                     if (oldest === undefined) break;
                     inFlight.delete(oldest);
+                    onError?.(`Evicted incomplete in-flight message '${oldest}' (maxInFlight=${maxInFlight})`);
                 }
                 entry = { parts: new Map(), totalChars: 0, total };
                 inFlight.set(id, entry);
             } else if (entry.total !== total) {
-                inFlight.delete(id);
+                markAborted(id, `Chunk total mismatch for message '${id}': expected ${entry.total}, got ${total}`);
                 return;
             }
             if (!entry.parts.has(index)) {
                 if (entry.totalChars + payload.length > maxChars) {
-                    inFlight.delete(id);
+                    markAborted(id, `Assembled message '${id}' exceeds maxAssembledChars (${maxChars})`);
                     return;
                 }
                 entry.parts.set(index, payload);
@@ -260,6 +314,7 @@ export function createDataChannelTextDeframer(
         },
         clear() {
             inFlight.clear();
+            abortedIds.clear();
         },
     };
 }
@@ -271,7 +326,15 @@ export function dataChannelTransport(channel: RTCDataChannel): SyncTransport {
     let closeNotified = false;
 
     const sender = createDataChannelTextSender(channel);
-    const deframer = createDataChannelTextDeframer((data) => transport.onMessage?.(data));
+    const deframer = createDataChannelTextDeframer(
+        (data) => transport.onMessage?.(data),
+        {
+            onError: () => {
+                transport.onError?.();
+                transport.close();
+            },
+        },
+    );
 
     const notifyOpen = () => {
         if (openNotified || !onOpenCb || channel.readyState !== 'open') return;

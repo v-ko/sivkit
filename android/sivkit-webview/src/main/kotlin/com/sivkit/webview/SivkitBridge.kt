@@ -50,8 +50,29 @@ class SivkitBridge(
         }
     }
 
+    val isReady: Boolean
+        get() = replyProxy != null
+
     fun clearReplyProxy() {
-        runOnMain { replyProxy = null }
+        runOnMain {
+            replyProxy = null
+            bufferedEvents.clear()
+        }
+    }
+
+    private fun assignReplyProxy(proxy: JavaScriptReplyProxy) {
+        replyProxy = proxy
+        while (bufferedEvents.isNotEmpty() && replyProxy === proxy) {
+            val frame = bufferedEvents.removeFirst()
+            try {
+                proxy.postMessage(frame)
+            } catch (e: Exception) {
+                Log.w(TAG, "Bridge postMessage failed while flushing buffer: ${e.message}")
+                bufferedEvents.addFirst(frame)
+                replyProxy = null
+                return
+            }
+        }
     }
 
     fun emit(plugin: String, event: String, data: Map<String, Any?> = emptyMap()) {
@@ -96,7 +117,6 @@ class SivkitBridge(
 
         when (obj["type"]?.toString()) {
             "hello" -> {
-                replyProxy = proxy
                 val ready = JsonCodec.canonicalJson(
                     linkedMapOf(
                         "type" to "ready",
@@ -104,14 +124,12 @@ class SivkitBridge(
                     ),
                 )
                 safePost(proxy, ready)
-                while (bufferedEvents.isNotEmpty()) {
-                    safePost(proxy, bufferedEvents.removeFirst())
-                }
+                assignReplyProxy(proxy)
             }
 
             "call" -> {
                 if (replyProxy == null) {
-                    replyProxy = proxy
+                    assignReplyProxy(proxy)
                 }
                 val id = obj["id"]?.toString() ?: return
                 val pluginName = obj["plugin"]?.toString() ?: ""

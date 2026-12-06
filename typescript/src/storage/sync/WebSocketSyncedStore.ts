@@ -1077,8 +1077,18 @@ export class WebSocketSyncedStore extends SyncedStore {
     // -- Helpers -----------------------------------------------------------
 
     private _send(msg: WsSyncMessage): void {
-        if (this._transport && this._transport.isOpen) {
-            this._transport.send(JSON.stringify(msg));
+        const transport = this._transport;
+        if (transport && transport.isOpen) {
+            try {
+                transport.send(JSON.stringify(msg));
+            } catch (err) {
+                try {
+                    transport.close();
+                } catch {
+                    // Preserve the original send error if close also fails.
+                }
+                throw err;
+            }
         }
     }
 
