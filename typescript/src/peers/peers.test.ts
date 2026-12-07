@@ -1,12 +1,23 @@
-jest.mock("strophe.js", () => ({
-    $iq: jest.fn(),
-    $msg: jest.fn(),
-    $pres: jest.fn(),
-    Strophe: { Status: {}, Connection: jest.fn() },
-}));
+const stropheMock = {
+    $iq: jest.fn(() => ({ c: jest.fn().mockReturnThis() })),
+    $msg: jest.fn(() => ({ c: jest.fn().mockReturnThis(), t: jest.fn().mockReturnThis(), up: jest.fn().mockReturnThis() })),
+    $pres: jest.fn(() => ({})),
+    Strophe: {
+        Status: {
+            CONNECTING: 1,
+            CONNFAIL: 2,
+            AUTHFAIL: 4,
+            CONNECTED: 5,
+            DISCONNECTED: 6,
+        },
+        Connection: jest.fn(),
+    },
+};
+
+jest.mock("strophe.js", () => stropheMock);
 
 import { PeerLink } from "./peerLink";
-import { assertSecureServiceUrl, parseExternalServices } from "./xmppSignaling";
+import { assertSecureServiceUrl, parseExternalServices, XmppSignaling } from "./xmppSignaling";
 
 const extDiscoRoot = (services: Record<string, string>[]) =>
     ({
@@ -27,9 +38,18 @@ describe("assertSecureServiceUrl", () => {
 });
 
 describe("parseExternalServices (XEP-0215)", () => {
-    it("maps STUN/TURN entries, strips ?transport= on STUN, brackets IPv6, and skips non-ICE", () => {
+    it("maps STUN/TURN entries, strips ?transport= on STUN, brackets IPv6, deduplicates, and skips non-ICE", () => {
         const root = extDiscoRoot([
             { type: "stun", transport: "udp", host: "stun.example.org", port: "3478" },
+            { type: "stun", transport: "tcp", host: "stun.example.org", port: "3478" },
+            {
+                type: "turn",
+                transport: "udp",
+                host: "turn.example.org",
+                port: "3478",
+                username: "1700000:user",
+                password: "secret",
+            },
             {
                 type: "turn",
                 transport: "udp",
@@ -325,7 +345,9 @@ describe("PeerLink", () => {
         await new Promise((r) => setTimeout(r, 10));
         expect(created[1].transceivers[0].arg).toBe(mic);
 
-        // Reconnect after mic ended degrades safely to a trackless "audio" transceiver.
+        // Once reconnected, a subsequent failure retries immediately and degrades an ended mic track.
+        created[1].connectionState = "connected";
+        created[1].onconnectionstatechange?.();
         (mic as any).readyState = "ended";
         created[1].connectionState = "failed";
         created[1].onconnectionstatechange?.();
@@ -343,5 +365,170 @@ describe("PeerLink", () => {
         expect(await link.setTrack("audio", null)).toBe(true);
         expect(created[2].transceivers[0].sender.track).toBeNull();
         link.close();
+    });
+
+    it("settles ICE early on relay/srflx, recovers from unanswered offers, and backs off repeated failures", async () => {
+        jest.useFakeTimers();
+        try {
+            const created: any[] = [];
+            (globalThis as any).RTCPeerConnection = class {
+                connectionState: RTCPeerConnectionState = "new";
+                iceGatheringState: RTCIceGatheringState = "gathering";
+                localDescription: any = null;
+                onconnectionstatechange: (() => void) | null = null;
+                listeners = new Map<string, Set<(e: any) => void>>();
+                constructor(public config: RTCConfiguration = {}) {
+                    created.push(this);
+                }
+                createDataChannel(label: string) {
+                    return { label, readyState: "connecting", addEventListener() {}, close() {} } as unknown as RTCDataChannel;
+                }
+                async setLocalDescription() {
+                    this.localDescription = { type: "offer", sdp: "v=0" };
+                }
+                async setRemoteDescription() {}
+                addEventListener(type: string, cb: (e: any) => void) {
+                    let set = this.listeners.get(type);
+                    if (!set) {
+                        set = new Set();
+                        this.listeners.set(type, set);
+                    }
+                    set.add(cb);
+                }
+                removeEventListener(type: string, cb: (e: any) => void) {
+                    this.listeners.get(type)?.delete(cb);
+                }
+                emitCandidate(type: string | null) {
+                    const event = type ? { candidate: { type, candidate: `candidate:1 1 udp 1 1.2.3.4 9 typ ${type}` } } : { candidate: null };
+                    for (const cb of [...(this.listeners.get("icecandidate") ?? [])]) cb(event);
+                }
+                close() {
+                    this.connectionState = "closed";
+                }
+            };
+
+            const sent: any[] = [];
+            const link = new PeerLink({
+                send: (sig) => sent.push(sig),
+                log: () => {},
+                getIceServers: async () => [{ urls: "turn:turn.example.org:3478?transport=udp" }],
+            });
+
+            // 1. With TURN configured, srflx alone does not settle early; relay settles after 400ms.
+            const callPromise = link.call([], ["agent-sync"]);
+            await jest.advanceTimersByTimeAsync(0);
+            created[0].emitCandidate("srflx");
+            await jest.advanceTimersByTimeAsync(500);
+            expect(sent).toHaveLength(0);
+
+            created[0].emitCandidate("relay");
+            await jest.advanceTimersByTimeAsync(399);
+            expect(sent).toHaveLength(0);
+            await jest.advanceTimersByTimeAsync(1);
+            await callPromise;
+            expect(sent).toHaveLength(1);
+
+            // 2. Unanswered offer triggers retry after 15s offer timeout (first retry is immediate).
+            await jest.advanceTimersByTimeAsync(15_000);
+            expect(created).toHaveLength(2);
+
+            // 3. Consecutive failures back off (2s, then 4s) instead of looping immediately.
+            created[1].connectionState = "failed";
+            created[1].onconnectionstatechange?.();
+            await jest.advanceTimersByTimeAsync(1999);
+            expect(created).toHaveLength(2);
+            await jest.advanceTimersByTimeAsync(1);
+            expect(created).toHaveLength(3);
+
+            created[2].connectionState = "failed";
+            created[2].onconnectionstatechange?.();
+            await jest.advanceTimersByTimeAsync(3999);
+            expect(created).toHaveLength(3);
+            await jest.advanceTimersByTimeAsync(1);
+            expect(created).toHaveLength(4);
+
+            // 4. Explicit call() resets backoff so immediate reconnect works on peer-online / probe.
+            const freshCall = link.call([], ["agent-sync"]);
+            await jest.advanceTimersByTimeAsync(0);
+            created[4].emitCandidate("relay");
+            await jest.advanceTimersByTimeAsync(400);
+            await freshCall;
+            created[4].connectionState = "failed";
+            created[4].onconnectionstatechange?.();
+            await jest.advanceTimersByTimeAsync(0);
+            expect(created).toHaveLength(6);
+
+            link.close();
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+});
+
+describe("XmppSignaling liveness", () => {
+    it("recovers from stalled handshake, keeps alive on XEP-0199 ping, and probes half-open sockets", () => {
+        jest.useFakeTimers();
+        try {
+            let connectCalls = 0;
+            let lastCb: ((status: number, cond?: string) => void) | null = null;
+            let iqCalls: Array<{ ok: (s: any) => void; err: (s: any) => void }> = [];
+            const fakeConn = {
+                authenticated: false,
+                reset: jest.fn(),
+                connect: jest.fn((_jid: string, _pw: string, cb: (s: number, c?: string) => void) => {
+                    connectCalls++;
+                    lastCb = cb;
+                }),
+                disconnect: jest.fn(() => {
+                    fakeConn.authenticated = false;
+                }),
+                addHandler: jest.fn(),
+                send: jest.fn(),
+                sendIQ: jest.fn((_iq: any, ok: (s: any) => void, err: (s: any) => void) => {
+                    iqCalls.push({ ok, err });
+                }),
+            };
+            stropheMock.Strophe.Connection.mockImplementation(() => fakeConn);
+
+            const statuses: string[] = [];
+            const xmpp = new XmppSignaling(
+                { service: "wss://xmpp.example.org/ws", account: "u@example.org", password: "pw" },
+                "phone",
+                "desktop",
+                { publicKey: "pk" } as any,
+                { get: async () => undefined, save: async () => {} },
+                { log: () => {}, onStatus: (s) => statuses.push(s), onMessage: () => {} },
+            );
+
+            // 1. Stalled handshake (no CONNECTED/DISCONNECTED) times out after 15s and schedules reconnect.
+            expect(connectCalls).toBe(1);
+            jest.advanceTimersByTime(15_000);
+            expect(fakeConn.disconnect).toHaveBeenCalledTimes(1);
+            expect(statuses[statuses.length - 1]).toBe("reconnecting");
+
+            // 2. probe() cancels backoff timer and reconnects immediately.
+            xmpp.probe();
+            expect(connectCalls).toBe(2);
+
+            // 3. Connected -> periodic XEP-0199 ping treats an error stanza (e.g. service-unavailable) as alive.
+            fakeConn.authenticated = true;
+            lastCb!(stropheMock.Strophe.Status.CONNECTED);
+            expect(xmpp.online).toBe(true);
+            jest.advanceTimersByTime(45_000);
+            expect(iqCalls).toHaveLength(1);
+            iqCalls[0].err({ nodeName: "iq" });
+            jest.advanceTimersByTime(10_000);
+            expect(xmpp.online).toBe(true);
+
+            // 4. probe() on a half-open socket sends a 5s ping and reconnects immediately when it times out.
+            xmpp.probe();
+            expect(iqCalls).toHaveLength(2);
+            jest.advanceTimersByTime(5_000);
+            expect(connectCalls).toBe(3);
+
+            xmpp.disconnect();
+        } finally {
+            jest.useRealTimers();
+        }
     });
 });

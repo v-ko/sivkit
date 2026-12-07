@@ -57,6 +57,7 @@ interface SivkitHost {
     fun hasPermission(permission: String): Boolean
     fun requestPermissions(permissions: Array<String>, callback: (Map<String, Boolean>) -> Unit)
     fun runOnUiThread(block: () -> Unit)
+    fun setRendererKeepAlive(keepAlive: Boolean) {}
 }
 
 /**

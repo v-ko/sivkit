@@ -22,8 +22,13 @@ export type SignalingEvents = {
 
 const firstRetryDelay = 1000;
 const maxRetryDelay = 30_000;
+const CONNECT_TIMEOUT_MS = 15_000;
+const PING_INTERVAL_MS = 45_000;
+const PING_TIMEOUT_MS = 10_000;
+const PROBE_PING_TIMEOUT_MS = 5_000;
 const EXTDISCO_NS = "urn:xmpp:extdisco:2";
 const HINTS_NS = "urn:xmpp:hints";
+const PING_NS = "urn:xmpp:ping";
 const ICE_TYPES = new Set(["stun", "stuns", "turn", "turns"]);
 const REPLAY_WINDOW_MS = 2 * 60 * 1000;
 const MAX_SEEN_IVS = 512;
@@ -40,9 +45,10 @@ export function assertSecureServiceUrl(service: string): void {
   }
 }
 
-// Parses a XEP-0215 <iq type='result'> or <services> element into RTCIceServer entries.
+// Parses a XEP-0215 <iq type='result'> or <services> element into deduplicated RTCIceServer entries.
 export function parseExternalServices(root: Element): RTCIceServer[] {
   const servers: RTCIceServer[] = [];
+  const seen = new Set<string>();
   for (const el of Array.from(root.getElementsByTagName("service"))) {
     const type = el.getAttribute("type")?.toLowerCase();
     const rawHost = el.getAttribute("host");
@@ -52,9 +58,13 @@ export function parseExternalServices(root: Element): RTCIceServer[] {
     const transport = el.getAttribute("transport")?.toLowerCase();
     // Per RFC 7064/7065, ?transport= is valid only on turn:/turns: URIs; browsers reject it on stun:.
     const query = transport && (type === "turn" || type === "turns") ? `?transport=${transport}` : "";
-    const server: RTCIceServer = { urls: `${type}:${host}${port ? `:${port}` : ""}${query}` };
+    const urls = `${type}:${host}${port ? `:${port}` : ""}${query}`;
     const username = el.getAttribute("username");
     const password = el.getAttribute("password");
+    const dedupKey = `${urls}\0${username ?? ""}\0${password ?? ""}`;
+    if (seen.has(dedupKey)) continue;
+    seen.add(dedupKey);
+    const server: RTCIceServer = { urls };
     if (username) server.username = username;
     if (password) server.credential = password;
     servers.push(server);
@@ -79,6 +89,12 @@ export class XmppSignaling {
   private readonly events: SignalingEvents;
   private retryDelay = firstRetryDelay;
   private retryTimer?: ReturnType<typeof setTimeout>;
+  private connectTimer?: ReturnType<typeof setTimeout>;
+  private pingInterval?: ReturnType<typeof setInterval>;
+  private pingTimeout?: ReturnType<typeof setTimeout>;
+  private connectGen = 0;
+  private connected = false;
+  private inFlightPing = false;
   private stopped = false;
   private authFailed = false;
   private readonly seenIvs = new Map<string, number>();
@@ -101,6 +117,26 @@ export class XmppSignaling {
     this.trust = trust;
     this.events = events;
     this.connect("connecting");
+  }
+
+  get online(): boolean {
+    return this.connected && Boolean(this.connection.authenticated);
+  }
+
+  // Called on foreground resume or network switch: cancels reconnect backoff immediately, or
+  // sends a short XEP-0199 ping to detect and tear down a half-open socket.
+  probe(): void {
+    if (this.stopped || this.authFailed) return;
+    if (this.retryTimer !== undefined) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = undefined;
+      this.retryDelay = firstRetryDelay;
+      this.connect("reconnecting");
+      return;
+    }
+    if (this.online) {
+      this.sendPing(PROBE_PING_TIMEOUT_MS, true);
+    }
   }
 
   // Seals the message for one paired device.
@@ -179,19 +215,52 @@ export class XmppSignaling {
 
   disconnect(): void {
     this.stopped = true;
+    this.connectGen++;
+    this.connected = false;
     clearTimeout(this.retryTimer);
+    this.retryTimer = undefined;
+    this.clearLivenessTimers();
     this.connection.disconnect();
   }
 
+  private clearLivenessTimers(): void {
+    clearTimeout(this.connectTimer);
+    this.connectTimer = undefined;
+    clearInterval(this.pingInterval);
+    this.pingInterval = undefined;
+    clearTimeout(this.pingTimeout);
+    this.pingTimeout = undefined;
+    this.inFlightPing = false;
+  }
+
   private connect(status: SignalingStatus): void {
+    const gen = ++this.connectGen;
+    this.connected = false;
+    clearTimeout(this.retryTimer);
+    this.retryTimer = undefined;
+    this.clearLivenessTimers();
     this.events.onStatus?.(status);
     const { account, connection, resource, events } = this;
+    // Guard stalled handshakes and Strophe's silent pre-connected close when close code != 1006.
+    this.connectTimer = setTimeout(() => {
+      if (gen !== this.connectGen || this.stopped || this.connected) return;
+      this.events.log("XMPP connect timed out");
+      this.connectGen++;
+      this.clearLivenessTimers();
+      try {
+        connection.disconnect();
+      } catch {
+        // Ignore teardown errors on a wedged socket.
+      }
+      this.onDisconnected();
+    }, CONNECT_TIMEOUT_MS);
     // Strophe requires a reset before it reuses a connection. It also drops the old handlers.
     connection.reset();
-    connection.connect(`${account.account}/${resource}`, this.password, (status, condition) => {
-      events.log(`XMPP ${statusNames.get(status) ?? status}${condition ? `: ${condition}` : ""}`);
-      if (status === Strophe.Status.CONNECTED) this.onConnected();
-      if (status === Strophe.Status.AUTHFAIL) {
+    connection.connect(`${account.account}/${resource}`, this.password, (stropheStatus, condition) => {
+      if (gen !== this.connectGen) return;
+      events.log(`XMPP ${statusNames.get(stropheStatus) ?? stropheStatus}${condition ? `: ${condition}` : ""}`);
+      if (stropheStatus === Strophe.Status.CONNECTED) this.onConnected(gen);
+      if (stropheStatus === Strophe.Status.AUTHFAIL) {
         // A wrong password does not get better with time. A resource conflict with an old
         // session of this device does. Strophe does not disconnect by itself here.
         if (condition !== "conflict") {
@@ -201,12 +270,15 @@ export class XmppSignaling {
         }
         connection.disconnect();
       }
-      if (status === Strophe.Status.DISCONNECTED) this.onDisconnected();
+      if (stropheStatus === Strophe.Status.DISCONNECTED) this.onDisconnected();
     });
   }
 
-  private onConnected(): void {
+  private onConnected(gen: number): void {
     const { connection, events, peerJid } = this;
+    clearTimeout(this.connectTimer);
+    this.connectTimer = undefined;
+    this.connected = true;
     this.retryDelay = firstRetryDelay;
     events.onStatus?.("online");
     // Resources of one account get each other's presence, so this fires on both sides.
@@ -237,13 +309,76 @@ export class XmppSignaling {
       peerJid,
     );
     connection.send($pres());
+    this.pingInterval = setInterval(() => {
+      if (gen !== this.connectGen || this.stopped || !this.connected) return;
+      this.sendPing(PING_TIMEOUT_MS, false);
+    }, PING_INTERVAL_MS);
+  }
+
+  // XEP-0199 server ping. Any IQ response (even <service-unavailable/>) proves the stream is alive;
+  // only a timeout indicates a dead/half-open socket.
+  private sendPing(timeoutMs: number, reconnectImmediately: boolean): void {
+    if (!this.online || this.stopped || this.inFlightPing) return;
+    const domain = this.account.account.split("@")[1];
+    if (!domain) return;
+    const gen = this.connectGen;
+    this.inFlightPing = true;
+    let settled = false;
+
+    const succeed = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(this.pingTimeout);
+      this.pingTimeout = undefined;
+      if (gen === this.connectGen) this.inFlightPing = false;
+    };
+
+    const fail = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(this.pingTimeout);
+      this.pingTimeout = undefined;
+      if (gen !== this.connectGen || this.stopped || !this.connected) return;
+      this.events.log("XMPP ping timed out");
+      this.connected = false;
+      this.connectGen++;
+      this.clearLivenessTimers();
+      try {
+        this.connection.disconnect();
+      } catch {
+        // Ignore teardown errors on a half-open socket.
+      }
+      this.retryDelay = firstRetryDelay;
+      if (reconnectImmediately) {
+        this.connect("reconnecting");
+      } else {
+        this.onDisconnected();
+      }
+    };
+
+    this.pingTimeout = setTimeout(fail, timeoutMs);
+    const request = $iq({ type: "get", to: domain }).c("ping", { xmlns: PING_NS });
+    this.connection.sendIQ(
+      request,
+      () => succeed(),
+      (stanza) => {
+        if (stanza) succeed();
+        else fail();
+      },
+      timeoutMs,
+    );
   }
 
   private onDisconnected(): void {
+    this.connected = false;
+    this.clearLivenessTimers();
     if (this.stopped || this.authFailed) return this.events.onStatus?.("offline");
     this.events.log(`logging in again in ${this.retryDelay / 1000} s`);
     clearTimeout(this.retryTimer);
-    this.retryTimer = setTimeout(() => this.connect("reconnecting"), this.retryDelay);
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = undefined;
+      this.connect("reconnecting");
+    }, this.retryDelay);
     this.retryDelay = Math.min(this.retryDelay * 2, maxRetryDelay);
     this.events.onStatus?.("reconnecting");
   }

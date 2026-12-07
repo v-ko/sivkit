@@ -248,6 +248,17 @@ abstract class SivkitWebActivity : AppCompatActivity(), SivkitHost {
         super.runOnUiThread(block)
     }
 
+    override fun setRendererKeepAlive(keepAlive: Boolean) {
+        runOnUiThread {
+            if (destroyed || webViewDestroyed || !::webView.isInitialized) return@runOnUiThread
+            if (keepAlive) {
+                webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+            } else {
+                webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, true)
+            }
+        }
+    }
+
     private fun enqueuePermissions(
         permissions: Array<String>,
         tag: Any?,

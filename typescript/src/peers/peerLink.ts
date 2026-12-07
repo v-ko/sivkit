@@ -18,6 +18,14 @@ export type PeerLinkEvents = {
 
 // A disconnected connection often recovers alone, for example after a short Wi-Fi drop.
 const recoveryWait = 5000;
+// If an offer is dropped (e.g. XMPP offline/half-open) or unanswered, retry instead of wedging in "new".
+const OFFER_TIMEOUT_MS = 15_000;
+const FAILED_RETRY_BASE_MS = 2000;
+const FAILED_RETRY_MAX_MS = 15_000;
+// Cap ICE gathering so one unreachable STUN/TURN server cannot stall offer/answer for 30+ seconds.
+const GATHERING_TIMEOUT_MS = 4000;
+// Once a usable candidate (relay when TURN is configured, else srflx) lands, wait briefly for peers and send.
+const ICE_SETTLE_MS = 400;
 
 // The calling side offers its tracks and named data channels, and the other side answers. Each
 // side sends its description only after ICE gathering is complete, so one message per side is
@@ -33,6 +41,8 @@ export class PeerLink {
   private readonly activeChannels = new Map<string, RTCDataChannel>();
   private readonly dynamicLabels = new Set<string>();
   private retryTimer?: ReturnType<typeof setTimeout>;
+  private offerTimer?: ReturnType<typeof setTimeout>;
+  private retryBackoffMs = 0;
 
   constructor(events: PeerLinkEvents) {
     this.events = events;
@@ -46,6 +56,11 @@ export class PeerLink {
   // trackless transceivers by media kind) and data channels. Active dynamic channels remain open
   // across restarts until closeDataChannel() or close().
   async call(tracks: TrackSpec[], channels: string[] = []): Promise<void> {
+    this.retryBackoffMs = 0;
+    await this.startCall(tracks, channels);
+  }
+
+  private async startCall(tracks: TrackSpec[], channels: string[]): Promise<void> {
     const gen = ++this.generation;
     this.detachConnection(false);
     this.tracks = [...tracks];
@@ -74,7 +89,7 @@ export class PeerLink {
     }
     if (this.connection !== connection) return;
     await connection.setLocalDescription();
-    await this.sendDescription(connection, call);
+    await this.sendDescription(connection, call, hasTurnServer(iceServers));
   }
 
   // Replaces the outgoing track on an existing pre-negotiated transceiver of *kind* without SDP
@@ -150,8 +165,10 @@ export class PeerLink {
       const connection = this.newConnection(signal.call, iceServers);
       await connection.setRemoteDescription(signal);
       await connection.setLocalDescription();
-      await this.sendDescription(connection, signal.call);
+      await this.sendDescription(connection, signal.call, hasTurnServer(iceServers));
     } else if (signal.call === this.currentCall) {
+      clearTimeout(this.offerTimer);
+      this.offerTimer = undefined;
       await this.connection?.setRemoteDescription(signal);
     } else {
       this.events.log("ignored answer to an older offer");
@@ -160,6 +177,7 @@ export class PeerLink {
 
   close(): void {
     this.generation++;
+    this.retryBackoffMs = 0;
     this.detachConnection(true);
     this.events.onStatus?.("offline");
   }
@@ -189,6 +207,9 @@ export class PeerLink {
 
   private detachConnection(clearDynamic: boolean): void {
     clearTimeout(this.retryTimer);
+    this.retryTimer = undefined;
+    clearTimeout(this.offerTimer);
+    this.offerTimer = undefined;
     const prev = this.connection;
     this.connection = null;
     this.tracks = null;
@@ -245,49 +266,132 @@ export class PeerLink {
   private onStateChange(state: RTCPeerConnectionState): void {
     const { events, tracks, channels } = this;
     clearTimeout(this.retryTimer);
+    this.retryTimer = undefined;
     if (state === "connected") {
+      clearTimeout(this.offerTimer);
+      this.offerTimer = undefined;
+      this.retryBackoffMs = 0;
       events.onStatus?.("connected");
     } else if (state === "disconnected") {
       events.onStatus?.("reconnecting");
-      if (tracks) this.retryTimer = setTimeout(() => this.callAgain(tracks, channels), recoveryWait);
+      if (tracks) {
+        this.retryTimer = setTimeout(() => {
+          this.retryTimer = undefined;
+          this.callAgain(tracks, channels);
+        }, recoveryWait);
+      }
     } else if (state === "failed") {
+      clearTimeout(this.offerTimer);
+      this.offerTimer = undefined;
       // The answering side waits for a new offer.
       events.onStatus?.(tracks ? "reconnecting" : "offline");
-      if (tracks) this.callAgain(tracks, channels);
+      if (tracks) this.scheduleBackoffRetry(tracks, channels);
     }
+  }
+
+  private armOfferTimeout(connection: RTCPeerConnection): void {
+    clearTimeout(this.offerTimer);
+    this.offerTimer = setTimeout(() => {
+      this.offerTimer = undefined;
+      if (connection !== this.connection || connection.connectionState === "connected") return;
+      const { tracks, channels } = this;
+      if (!tracks) return;
+      this.events.log("offer timed out");
+      this.events.onStatus?.("reconnecting");
+      this.scheduleBackoffRetry(tracks, channels);
+    }, OFFER_TIMEOUT_MS);
+  }
+
+  private scheduleBackoffRetry(tracks: TrackSpec[], channels: string[]): void {
+    const delay = this.retryBackoffMs;
+    this.retryBackoffMs =
+      delay === 0 ? FAILED_RETRY_BASE_MS : Math.min(delay * 2, FAILED_RETRY_MAX_MS);
+    if (delay === 0) {
+      this.callAgain(tracks, channels);
+      return;
+    }
+    this.events.log(`calling again in ${delay / 1000} s`);
+    clearTimeout(this.retryTimer);
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = undefined;
+      this.callAgain(tracks, channels);
+    }, delay);
   }
 
   private callAgain(tracks: TrackSpec[], channels: string[]): void {
     this.events.log("calling again");
-    this.call(tracks, channels).catch((error) => this.events.log(`error: ${error}`));
+    this.startCall(tracks, channels).catch((error) => this.events.log(`error: ${error}`));
   }
 
-  private async sendDescription(connection: RTCPeerConnection, call: string): Promise<void> {
-    await gatheringComplete(connection);
+  private async sendDescription(
+    connection: RTCPeerConnection,
+    call: string,
+    hasTurn: boolean,
+  ): Promise<void> {
+    await gatheringComplete(connection, hasTurn);
     if (connection !== this.connection || !connection.localDescription) return;
     const { type, sdp } = connection.localDescription;
     const types = Array.from(new Set(Array.from(sdp.matchAll(/ typ (\w+)/g), (m) => m[1])));
+    if (type === "offer") {
+      this.armOfferTimeout(connection);
+    }
     this.events.send({ type: type as Signal["type"], sdp, call });
     this.events.log(`sent ${type} (${types.join(",") || "no candidates"})`);
   }
 }
 
-// Cap ICE gathering so one unreachable STUN/TURN server cannot stall offer/answer for 30+ seconds.
-const GATHERING_TIMEOUT_MS = 4000;
+function hasTurnServer(iceServers: RTCIceServer[]): boolean {
+  return iceServers.some((server) => {
+    const urls = Array.isArray(server.urls) ? server.urls : [server.urls];
+    return urls.some((u) => /^turns?:/i.test(u));
+  });
+}
 
-function gatheringComplete(connection: RTCPeerConnection): Promise<void> {
+function candidateType(candidate: RTCIceCandidate): string | undefined {
+  if (candidate.type) return candidate.type;
+  return /\btyp\s+(\w+)/.exec(candidate.candidate ?? "")?.[1];
+}
+
+function gatheringComplete(connection: RTCPeerConnection, hasTurn: boolean): Promise<void> {
   return new Promise((resolve) => {
     if (connection.iceGatheringState === "complete") return resolve();
     let done = false;
+    let settleTimer: ReturnType<typeof setTimeout> | undefined;
+    const targetType = hasTurn ? "relay" : "srflx";
+
+    const armSettle = () => {
+      if (settleTimer === undefined) {
+        settleTimer = setTimeout(finish, ICE_SETTLE_MS);
+      }
+    };
+    const onGatheringChange = () => {
+      if (connection.iceGatheringState === "complete") finish();
+    };
+    const onIceCandidate = (event: RTCPeerConnectionIceEvent) => {
+      if (!event.candidate) {
+        finish();
+        return;
+      }
+      const kind = candidateType(event.candidate);
+      if (kind === targetType || kind === "relay") {
+        armSettle();
+      }
+    };
     const finish = () => {
       if (done) return;
       done = true;
-      clearTimeout(timer);
+      clearTimeout(hardTimer);
+      clearTimeout(settleTimer);
+      connection.removeEventListener?.("icegatheringstatechange", onGatheringChange);
+      connection.removeEventListener?.("icecandidate", onIceCandidate);
       resolve();
     };
-    const timer = setTimeout(finish, GATHERING_TIMEOUT_MS);
-    connection.addEventListener("icegatheringstatechange", () => {
-      if (connection.iceGatheringState === "complete") finish();
-    });
+    const hardTimer = setTimeout(finish, GATHERING_TIMEOUT_MS);
+    connection.addEventListener?.("icegatheringstatechange", onGatheringChange);
+    connection.addEventListener?.("icecandidate", onIceCandidate);
+    const initialSdp = connection.localDescription?.sdp ?? "";
+    if (new RegExp(`\\btyp\\s+(?:${targetType}|relay)\\b`).test(initialSdp)) {
+      armSettle();
+    }
   });
 }
