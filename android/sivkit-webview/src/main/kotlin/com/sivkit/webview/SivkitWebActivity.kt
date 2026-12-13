@@ -193,6 +193,7 @@ abstract class SivkitWebActivity : AppCompatActivity(), SivkitHost {
 
         bridge = SivkitBridge(allowedOrigin, this)
         bridge.register(SivkitNavPlugin())
+        bridge.register(SivkitLifecyclePlugin())
         for (plugin in createPlugins()) {
             bridge.register(plugin)
         }

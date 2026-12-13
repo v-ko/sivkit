@@ -172,3 +172,9 @@ export const setCanGoBack = (enabled: boolean): Promise<void> | undefined =>
 
 export const onBackButton = (cb: () => void): ListenerHandle | undefined =>
     sivkitBridge.addListener('SivkitNav', 'backButton', () => cb());
+
+export const onAppResumed = (cb: () => void): ListenerHandle | undefined =>
+    sivkitBridge.addListener('SivkitLifecycle', 'appResumed', () => cb());
+
+export const onNetworkChanged = (cb: () => void): ListenerHandle | undefined =>
+    sivkitBridge.addListener('SivkitLifecycle', 'networkChanged', () => cb());
