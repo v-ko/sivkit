@@ -200,15 +200,21 @@ interface ActiveOp {
   id: string;
   kind: 'put' | 'get' | 'delete';
   mime: string;
+  expectedSize?: number;
+  receivedBytes: number;
+  metaReceived: boolean;
   chunks: ArrayBuffer[];
   resolve: (value: any) => void;
   reject: (err: Error) => void;
 }
 
+const DEFAULT_MAX_RECEIVE_BYTES = 50 * 1024 * 1024;
+
 export class DataChannelFileStoreAdapter implements FileStoreAdapter {
   private readonly transport: BlobTransport;
   private readonly chunkBytes: number;
   private readonly highWaterBytes: number;
+  private readonly maxReceiveBytes: number;
   private readonly openWaiters: Array<{ resolve: () => void; reject: (err: Error) => void }> = [];
   private drainWaiter: (() => void) | null = null;
   private queue: Promise<void> = Promise.resolve();
@@ -218,11 +224,17 @@ export class DataChannelFileStoreAdapter implements FileStoreAdapter {
 
   constructor(
     transport: BlobTransport,
-    options?: { chunkBytes?: number; highWaterBytes?: number; lowWaterBytes?: number },
+    options?: {
+      chunkBytes?: number;
+      highWaterBytes?: number;
+      lowWaterBytes?: number;
+      maxReceiveBytes?: number;
+    },
   ) {
     this.transport = transport;
     this.chunkBytes = options?.chunkBytes ?? BLOB_CHUNK_BYTES;
     this.highWaterBytes = options?.highWaterBytes ?? BLOB_HIGH_WATER_BYTES;
+    this.maxReceiveBytes = options?.maxReceiveBytes ?? DEFAULT_MAX_RECEIVE_BYTES;
     transport.bufferedAmountLowThreshold = options?.lowWaterBytes ?? BLOB_LOW_WATER_BYTES;
 
     transport.onOpen = () => {
@@ -251,7 +263,16 @@ export class DataChannelFileStoreAdapter implements FileStoreAdapter {
       const buffer = await blob.arrayBuffer();
 
       const responsePromise = new Promise<AddFileResult>((resolve, reject) => {
-        this.activeOp = { id, kind: 'put', mime, chunks: [], resolve, reject };
+        this.activeOp = {
+          id,
+          kind: 'put',
+          mime,
+          receivedBytes: 0,
+          metaReceived: false,
+          chunks: [],
+          resolve,
+          reject,
+        };
       });
 
       try {
@@ -288,6 +309,8 @@ export class DataChannelFileStoreAdapter implements FileStoreAdapter {
           id,
           kind: 'get',
           mime: 'application/octet-stream',
+          receivedBytes: 0,
+          metaReceived: false,
           chunks: [],
           resolve,
           reject,
@@ -308,7 +331,16 @@ export class DataChannelFileStoreAdapter implements FileStoreAdapter {
       await this.ensureOpen();
       const id = `blob-${++this.nextId}`;
       const responsePromise = new Promise<void>((resolve, reject) => {
-        this.activeOp = { id, kind: 'delete', mime: '', chunks: [], resolve, reject };
+        this.activeOp = {
+          id,
+          kind: 'delete',
+          mime: '',
+          receivedBytes: 0,
+          metaReceived: false,
+          chunks: [],
+          resolve,
+          reject,
+        };
       });
       try {
         this.transport.send(JSON.stringify({ op: 'delete', id, path }));
@@ -362,6 +394,19 @@ export class DataChannelFileStoreAdapter implements FileStoreAdapter {
 
     if (data instanceof ArrayBuffer) {
       if (op.kind === 'get') {
+        op.receivedBytes += data.byteLength;
+        if (
+          op.receivedBytes > this.maxReceiveBytes ||
+          (op.expectedSize !== undefined && op.receivedBytes > op.expectedSize)
+        ) {
+          this.failAll(
+            new Error(
+              `Blob transfer exceeded expected/max size (${op.receivedBytes} bytes)`,
+            ),
+          );
+          this.transport.close();
+          return;
+        }
         op.chunks.push(data);
       }
       return;
@@ -392,10 +437,33 @@ export class DataChannelFileStoreAdapter implements FileStoreAdapter {
     }
     if (op.kind === 'get' && msg.op === 'meta') {
       op.mime = msg.mime || 'application/octet-stream';
+      op.metaReceived = true;
+      if (typeof msg.size === 'number') {
+        if (!Number.isFinite(msg.size) || msg.size < 0 || msg.size > this.maxReceiveBytes) {
+          this.failAll(
+            new Error(`Blob size ${msg.size} exceeds maxReceiveBytes (${this.maxReceiveBytes})`),
+          );
+          this.transport.close();
+          return;
+        }
+        op.expectedSize = msg.size;
+      }
       return;
     }
     if (op.kind === 'get' && msg.op === 'end') {
       this.activeOp = null;
+      if (!op.metaReceived) {
+        op.reject(new Error('Blob transfer ended without metadata'));
+        return;
+      }
+      if (op.expectedSize !== undefined && op.receivedBytes !== op.expectedSize) {
+        op.reject(
+          new Error(
+            `Truncated blob transfer: expected ${op.expectedSize} bytes, received ${op.receivedBytes}`,
+          ),
+        );
+        return;
+      }
       op.resolve(new Blob(op.chunks, { type: op.mime }));
     }
   }
