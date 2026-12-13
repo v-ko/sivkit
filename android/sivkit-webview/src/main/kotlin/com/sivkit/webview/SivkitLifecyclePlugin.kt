@@ -48,11 +48,15 @@ class SivkitLifecyclePlugin : SivkitPlugin {
         }
 
         override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
-            val addrs = linkProperties.linkAddresses
-                .mapNotNull { it.address?.hostAddress }
+            // Track interface + IPv4 addresses only so routine IPv6 privacy-extension
+            // address rotation on the same active network does not tear down healthy links.
+            val ipv4Addrs = linkProperties.linkAddresses
+                .mapNotNull { it.address }
+                .filterIsInstance<java.net.Inet4Address>()
+                .mapNotNull { it.hostAddress }
                 .sorted()
                 .joinToString(",")
-            val key = "${network.networkHandle}:${linkProperties.interfaceName.orEmpty()}:$addrs"
+            val key = "${network.networkHandle}:${linkProperties.interfaceName.orEmpty()}:$ipv4Addrs"
             mainHandler.post {
                 if (destroyed) return@post
                 if (!networkInitialized) {
