@@ -437,17 +437,20 @@ export class DataChannelFileStoreAdapter implements FileStoreAdapter {
     }
     if (op.kind === 'get' && msg.op === 'meta') {
       op.mime = msg.mime || 'application/octet-stream';
-      op.metaReceived = true;
-      if (typeof msg.size === 'number') {
-        if (!Number.isFinite(msg.size) || msg.size < 0 || msg.size > this.maxReceiveBytes) {
-          this.failAll(
-            new Error(`Blob size ${msg.size} exceeds maxReceiveBytes (${this.maxReceiveBytes})`),
-          );
-          this.transport.close();
-          return;
-        }
-        op.expectedSize = msg.size;
+      if (
+        typeof msg.size !== 'number' ||
+        !Number.isFinite(msg.size) ||
+        msg.size < 0 ||
+        msg.size > this.maxReceiveBytes
+      ) {
+        this.failAll(
+          new Error(`Invalid or oversized blob metadata size: ${String(msg.size)}`),
+        );
+        this.transport.close();
+        return;
       }
+      op.metaReceived = true;
+      op.expectedSize = msg.size;
       return;
     }
     if (op.kind === 'get' && msg.op === 'end') {
