@@ -136,6 +136,86 @@ class Repository:
     def get_commit_graph(self) -> CommitGraph:
         return CommitGraph.from_data(self._commit_graph.data())
 
+    def list_branches(self) -> list[BranchMetadata]:
+        """Return metadata for all branches in the repository."""
+        return list(self._commit_graph.branches())
+
+    def create_branch(
+        self,
+        branch_name: str,
+        *,
+        from_commit_id: str | None = None,
+    ) -> BranchMetadata:
+        """Create a new branch (empty or pointing at ``from_commit_id``).
+
+        Does not switch ``current_branch``. Persists atomically to the adapter
+        before updating in-memory graph state.
+        """
+        if self._commit_graph.branch(branch_name) is not None:
+            raise ValueError(f'Branch "{branch_name}" already exists')
+        if from_commit_id is not None:
+            if self._commit_graph.commit(from_commit_id) is None:
+                raise ValueError(f"Commit {from_commit_id!r} not found in commit graph")
+
+        new_branch = BranchMetadata(name=branch_name, head_commit_id=from_commit_id)
+        self._vcs_adapter.apply_update(
+            InternalRepoUpdate(
+                added_commits=[],
+                removed_commits=[],
+                updated_commits=[],
+                added_branches=[new_branch],
+                updated_branches=[],
+                removed_branches=[],
+            )
+        )
+        self._commit_graph.create_branch(branch_name)
+        if from_commit_id is not None:
+            self._commit_graph.set_branch(branch_name, from_commit_id)
+        return new_branch
+
+    def checkout(self, branch_name: str) -> None:
+        """Switch ``current_branch`` by hydrating into fresh state and swapping atomically."""
+        if branch_name == self._current_branch:
+            return
+
+        remote_graph = self._vcs_adapter.get_commit_graph()
+        target_branch = remote_graph.branch(branch_name)
+        if target_branch is None:
+            all_branches = remote_graph.branches()
+            raise MissingBranchError(
+                f'Branch "{branch_name}" not found. '
+                f"Branches: {[b.name for b in all_branches]}"
+            )
+
+        new_store = InMemoryStore()
+        new_commit_by_id: dict[str, Commit] = {}
+
+        if target_branch.head_commit_id is not None:
+            branch_commits_meta = remote_graph.branch_commits(branch_name)
+            commit_ids = [c.id for c in branch_commits_meta]
+            commits = self._vcs_adapter.get_commits(commit_ids)
+            for commit_obj in commits:
+                new_store.apply_delta(Delta.from_data(commit_obj.delta_data))
+                new_commit_by_id[commit_obj.id] = commit_obj
+            new_hash_tree = build_hash_tree(new_store)
+            last_commit = commits[-1] if commits else None
+            if last_commit and last_commit.snapshot_hash:
+                computed = new_hash_tree.root_hash()
+                if computed != last_commit.snapshot_hash:
+                    raise RepositoryIntegrityError(
+                        f"Snapshot hash mismatch checking out {branch_name!r}: "
+                        f"computed={computed[:16]}... stored={last_commit.snapshot_hash[:16]}..."
+                    )
+        else:
+            new_hash_tree = build_hash_tree(new_store)
+
+        # Atomic swap after hydration and integrity verification succeed
+        self._head_store = new_store
+        self._hash_tree = new_hash_tree
+        self._commit_by_id = new_commit_by_id
+        self._commit_graph = remote_graph
+        self._current_branch = branch_name
+
     def get_commits(self, ids: list[str]) -> list[Commit]:
         result: list[Commit] = []
         for commit_id in ids:
@@ -201,29 +281,42 @@ class Repository:
             timestamp=timestamp,
         )
 
-        # Update graph + cache
+        updated_branch = BranchMetadata(
+            name=self._current_branch,
+            head_commit_id=commit.id,
+        )
+
+        # Persist to VcsAdapter FIRST; roll back in-memory store/tree on failure
+        try:
+            self._vcs_adapter.apply_update(
+                InternalRepoUpdate(
+                    added_commits=[commit],
+                    removed_commits=[],
+                    updated_commits=[],
+                    added_branches=[],
+                    updated_branches=[updated_branch],
+                    removed_branches=[],
+                )
+            )
+        except Exception:
+            reverted = applied_delta.reversed()
+            self._head_store.apply_delta(reverted)
+            update_hash_tree(self.hash_tree, self._head_store, reverted)
+            raise
+
+        # Advance in-memory graph + cache only after persistence succeeds
         self._commit_graph.add_commit(commit.metadata())
         self._commit_by_id[commit.id] = commit
         self._commit_graph.set_branch(self._current_branch, commit.id)
 
-        branch = self._commit_graph.branch(self._current_branch)
-        assert branch is not None
-
-        self._vcs_adapter.apply_update(
-            InternalRepoUpdate(
-                added_commits=[commit],
-                removed_commits=[],
-                updated_commits=[],
-                added_branches=[],
-                updated_branches=[branch],
-                removed_branches=[],
-            )
-        )
-
         return commit
 
     def reset(self, relative_to_head: int) -> None:
-        """Reset the current branch back by *relative_to_head* commits (negative number)."""
+        """Reset the current branch back by *relative_to_head* commits (negative number).
+
+        Preserves commits still reachable from any sibling branch so forked
+        branches never lose parent history.
+        """
         if relative_to_head == 0:
             return
         if relative_to_head > 0:
@@ -244,7 +337,7 @@ class Repository:
 
         target_commit = branch_commits[target_index]
 
-        # Revert by applying reversed deltas of commits being removed
+        # Revert by applying reversed deltas of commits being unwound on this branch
         commits_to_revert = branch_commits[target_index + 1 :]
         commits_to_revert_full = self.get_commits([c.id for c in commits_to_revert])
         reversed_deltas = [
@@ -252,34 +345,52 @@ class Repository:
             for c in commits_to_revert_full
         ]
         squashed_delta = squash_deltas(reversed_deltas)
+
+        # Only physically delete commits unreachable from all sibling branches
+        other_reachable: set[str] = set()
+        for b in self._commit_graph.branches():
+            if b.name == self._current_branch or b.head_commit_id is None:
+                continue
+            for cm in self._commit_graph.branch_commits(b.name):
+                other_reachable.add(cm.id)
+        orphan_commits = [c for c in commits_to_revert if c.id not in other_reachable]
+
+        # Validate snapshot hash before persisting
         self._head_store.apply_delta(squashed_delta)
-
-        # Remove from graph + cache
-        for c in commits_to_revert:
-            self._commit_by_id.pop(c.id, None)
-            self._commit_graph.remove_commit(c.id)
-
-        # Update hash tree
         update_hash_tree(self.hash_tree, self._head_store, squashed_delta)
-        self._commit_graph.set_branch(self._current_branch, target_commit.id)
-
-        # Integrity check
         snapshot_hash = self.hash_tree.root_hash()
         if snapshot_hash != target_commit.snapshot_hash:
+            # Roll back in-memory mutation
+            restored = squashed_delta.reversed()
+            self._head_store.apply_delta(restored)
+            update_hash_tree(self.hash_tree, self._head_store, restored)
             raise RepositoryIntegrityError("Snapshot hash mismatch after reset")
 
-        branch = self._commit_graph.branch(self._current_branch)
-        assert branch is not None
-        self._vcs_adapter.apply_update(
-            InternalRepoUpdate(
-                added_commits=[],
-                removed_commits=commits_to_revert,
-                updated_commits=[],
-                added_branches=[],
-                updated_branches=[branch],
-                removed_branches=[],
-            )
+        updated_branch = BranchMetadata(
+            name=self._current_branch,
+            head_commit_id=target_commit.id,
         )
+        try:
+            self._vcs_adapter.apply_update(
+                InternalRepoUpdate(
+                    added_commits=[],
+                    removed_commits=orphan_commits,
+                    updated_commits=[],
+                    added_branches=[],
+                    updated_branches=[updated_branch],
+                    removed_branches=[],
+                )
+            )
+        except Exception:
+            restored = squashed_delta.reversed()
+            self._head_store.apply_delta(restored)
+            update_hash_tree(self.hash_tree, self._head_store, restored)
+            raise
+
+        for c in orphan_commits:
+            self._commit_by_id.pop(c.id, None)
+            self._commit_graph.remove_commit(c.id)
+        self._commit_graph.set_branch(self._current_branch, target_commit.id)
 
     def close(self) -> None:
         self._vcs_adapter.close()
