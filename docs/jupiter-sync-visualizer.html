@@ -1,0 +1,860 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Jupiter OT Interactive Visualizer</title>
+<style>
+  :root {
+    --bg: #ffffff;
+    --surface: #f6f8fa;
+    --surface2: #eef2f6;
+    --border: #d0d7de;
+    --text: #1f2328;
+    --muted: #59636e;
+    --auth: #0969da;
+    --auth-bg: rgba(9, 105, 218, 0.12);
+    --recv: #bf8700;
+    --recv-bg: rgba(191, 135, 0, 0.14);
+    --ok: #1a7f37;
+    --ok-bg: rgba(26, 127, 55, 0.13);
+    --err: #cf222e;
+    --err-bg: rgba(207, 34, 46, 0.12);
+    --peel: #8250df;
+    --peel-bg: rgba(130, 80, 223, 0.13);
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0d1117;
+      --surface: #161b22;
+      --surface2: #1f2630;
+      --border: #30363d;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --auth: #58a6ff;
+      --auth-bg: rgba(88, 166, 255, 0.15);
+      --recv: #e3b341;
+      --recv-bg: rgba(227, 179, 65, 0.16);
+      --ok: #3fb950;
+      --ok-bg: rgba(63, 185, 80, 0.15);
+      --err: #f85149;
+      --err-bg: rgba(248, 81, 73, 0.16);
+      --peel: #bc8cff;
+      --peel-bg: rgba(188, 140, 255, 0.16);
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 12px;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: 13px;
+    line-height: 1.45;
+  }
+  .toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 10px;
+  }
+  .tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  button {
+    font-family: inherit;
+    font-size: 12px;
+    padding: 5px 10px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text);
+    cursor: pointer;
+    transition: background 0.12s, border-color 0.12s;
+  }
+  button:hover:not(:disabled) {
+    background: var(--surface2);
+    border-color: var(--muted);
+  }
+  button:disabled {
+    opacity: 0.42;
+    cursor: default;
+  }
+  button.active {
+    background: var(--auth-bg);
+    border-color: var(--auth);
+    color: var(--auth);
+    font-weight: 600;
+  }
+  .controls {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .step-counter {
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--muted);
+    min-width: 56px;
+    text-align: center;
+  }
+  .narration {
+    padding: 10px 12px;
+    border-radius: 8px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    margin-bottom: 10px;
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+  }
+  .badge {
+    font-family: var(--mono);
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 7px;
+    border-radius: 999px;
+    white-space: nowrap;
+  }
+  .badge.auth { background: var(--auth-bg); color: var(--auth); }
+  .badge.recv { background: var(--recv-bg); color: var(--recv); }
+  .badge.ok { background: var(--ok-bg); color: var(--ok); }
+  .badge.err { background: var(--err-bg); color: var(--err); }
+  .badge.peel { background: var(--peel-bg); color: var(--peel); }
+  .badge.neutral { background: var(--surface2); color: var(--muted); }
+
+  .main-grid {
+    display: grid;
+    grid-template-columns: 1fr 164px 1fr;
+    gap: 10px;
+    align-items: stretch;
+    margin-bottom: 10px;
+  }
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .card.recv-card { border-top: 3px solid var(--recv); }
+  .card.auth-card { border-top: 3px solid var(--auth); }
+  .card.converged { box-shadow: 0 0 0 1px var(--ok); }
+  .card-title {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-weight: 600;
+    font-size: 13px;
+  }
+  .coord {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--muted);
+  }
+  .kv-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .counter {
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 2px 6px;
+    border-radius: 5px;
+    background: var(--surface2);
+    border: 1px solid var(--border);
+  }
+  .store-box {
+    font-family: var(--mono);
+    font-size: 12px;
+    padding: 7px 9px;
+    border-radius: 6px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    white-space: pre-wrap;
+  }
+  .store-box.deleted {
+    color: var(--err);
+    border-style: dashed;
+  }
+  .list-label {
+    font-size: 11px;
+    color: var(--muted);
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+  }
+  .pills {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-height: 28px;
+  }
+  .pill {
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 3px 7px;
+    border-radius: 5px;
+    background: var(--surface2);
+    border: 1px solid var(--border);
+  }
+  .pill.empty { color: var(--muted); font-style: italic; background: transparent; border-style: dashed; }
+  .pill.peel-hl { background: var(--peel-bg); border-color: var(--peel); color: var(--peel); }
+
+  .wire-col {
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 6px;
+    background: var(--surface);
+    border: 1px dashed var(--border);
+    border-radius: 8px;
+    padding: 8px;
+  }
+  .wire-title {
+    text-align: center;
+    font-size: 11px;
+    color: var(--muted);
+    font-weight: 600;
+    text-transform: uppercase;
+  }
+  .msg {
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 4px 6px;
+    border-radius: 5px;
+    border: 1px solid var(--border);
+    word-break: break-word;
+  }
+  .msg.r2a { background: var(--recv-bg); border-color: var(--recv); color: var(--text); }
+  .msg.a2r { background: var(--auth-bg); border-color: var(--auth); color: var(--text); }
+  .msg.rej { background: var(--err-bg); border-color: var(--err); color: var(--err); }
+
+  .bottom-row {
+    display: grid;
+    grid-template-columns: 270px 1fr;
+    gap: 10px;
+    align-items: stretch;
+  }
+  .grid-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 10px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+  .grid-caption {
+    font-size: 11px;
+    color: var(--muted);
+    margin-bottom: 4px;
+    text-align: center;
+  }
+  .scratch-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 9px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .scratch-card.active-peel {
+    border-color: var(--peel);
+    background: var(--peel-bg);
+  }
+  .scratch-steps {
+    margin: 0;
+    padding-left: 18px;
+    font-family: var(--mono);
+    font-size: 11.5px;
+  }
+  .scratch-steps li { margin-bottom: 3px; }
+  .dots {
+    display: flex;
+    gap: 5px;
+    margin-top: 8px;
+    justify-content: center;
+  }
+  .dot {
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    border: 1px solid var(--border);
+    background: var(--surface2);
+    cursor: pointer;
+    padding: 0;
+  }
+  .dot.current {
+    background: var(--auth);
+    border-color: var(--auth);
+    transform: scale(1.2);
+  }
+  @media (max-width: 640px) {
+    .main-grid { grid-template-columns: 1fr; }
+    .bottom-row { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+  <div class="toolbar">
+    <div class="tabs" id="scenarioTabs"></div>
+    <div class="controls">
+      <button id="prevBtn">← Prev</button>
+      <span class="step-counter" id="stepCounter">1 / 1</span>
+      <button id="nextBtn">Next →</button>
+      <button id="playBtn">Play</button>
+      <button id="resetBtn">Reset</button>
+    </div>
+  </div>
+
+  <div class="narration">
+    <span class="badge neutral" id="stepBadge">STEP</span>
+    <span id="stepText"></span>
+  </div>
+
+  <div class="main-grid">
+    <div class="card recv-card" id="recvCard">
+      <div class="card-title">
+        <span>Receiver (Client)</span>
+        <span class="coord" id="recvCoord">(0, 0)</span>
+      </div>
+      <div class="kv-row" id="recvCounters"></div>
+      <div class="list-label">Local store: e1</div>
+      <div class="store-box" id="recvStore"></div>
+      <div class="list-label">_in_flight (unacked local)</div>
+      <div class="pills" id="recvInFlight"></div>
+    </div>
+
+    <div class="wire-col">
+      <div class="wire-title">Per-Direction FIFO</div>
+      <div id="wireMsgs" class="pills"></div>
+    </div>
+
+    <div class="card auth-card" id="authCard">
+      <div class="card-title">
+        <span>Authority (Server)</span>
+        <span class="coord" id="authCoord">(0, 0)</span>
+      </div>
+      <div class="kv-row" id="authCounters"></div>
+      <div class="list-label">Canonical store: e1</div>
+      <div class="store-box" id="authStore"></div>
+      <div class="list-label">_delta_history (unacked srv)</div>
+      <div class="pills" id="authHistory"></div>
+    </div>
+  </div>
+
+  <div class="bottom-row">
+    <div class="grid-card">
+      <div class="grid-caption">Jupiter 2D State Space (Right = Client ops, Down = Server ops)</div>
+      <svg id="gridSvg" width="248" height="148" viewBox="0 0 248 148"></svg>
+    </div>
+    <div class="scratch-card" id="scratchCard">
+      <div class="card-title">
+        <span id="scratchTitle">Transform / Scratch-Store Trace</span>
+      </div>
+      <ol class="scratch-steps" id="scratchSteps"></ol>
+    </div>
+  </div>
+
+  <div class="dots" id="stepDots"></div>
+
+<script>
+const SCENARIOS = [
+  {
+    id: "diamond",
+    label: "1. Basic Clash (2D Diamond)",
+    cols: 1,
+    rows: 1,
+    steps: [
+      {
+        badge: "SYNCED", badgeClass: "ok",
+        text: "Both peers start synced at (0, 0) after full_state. Entity e1 is {name: \"v0\", val: 0}.",
+        rCoord: [0, 0], aCoord: [0, 0],
+        rCounters: ["_tx_seq=0", "_authority_seq=0"],
+        aCounters: ["_tx_seq=0", "_receiver_acked_seq=0"],
+        rStore: '{ name: "v0", val: 0 }',
+        aStore: '{ name: "v0", val: 0 }',
+        inFlight: [], history: [], wire: [],
+        scratchTitle: "Starting state",
+        scratch: ["Both sides share the exact same canonical base at (client=0, server=0)."]
+      },
+      {
+        badge: "CONCURRENT", badgeClass: "recv",
+        text: "Both sides edit locally at the same time before seeing each other: Receiver moves Right to (1,0) with C1; Authority moves Down to (0,1) with S1.",
+        rCoord: [1, 0], aCoord: [0, 1],
+        rCounters: ["_tx_seq=1", "_authority_seq=0"],
+        aCounters: ["_tx_seq=1", "_receiver_acked_seq=0"],
+        rStore: '{ name: "client", val: 1 }',
+        aStore: '{ name: "server", val: 0 }',
+        inFlight: ['seq 1: C1 {name:"client", val:1}'],
+        history: ['seq 1: S1 {name:"server"}'],
+        wire: [
+          { dir: "r2a", text: "→ delta C1 (seq=1, base=0)" },
+          { dir: "a2r", text: "← delta S1 (seq=1)" }
+        ],
+        scratchTitle: "Opposite corners of the diamond",
+        scratch: [
+          "Receiver applied C1 optimistically and tagged it base_seq=0.",
+          "Authority applied S1 and stored history[1]=S1 until Receiver ACKs seq 1."
+        ]
+      },
+      {
+        badge: "AUTH OT", badgeClass: "auth",
+        text: "Authority receives C1 (base_seq=0 < _tx_seq=1). It folds transform_client_delta(C1, history[1]): server wins on name, disjoint val=1 survives! Authority reaches (1,1) and enqueues ack(C1).",
+        rCoord: [1, 0], aCoord: [1, 1],
+        rCounters: ["_tx_seq=1", "_authority_seq=0"],
+        aCounters: ["_tx_seq=1", "_receiver_acked_seq=0"],
+        rStore: '{ name: "client", val: 1 }',
+        aStore: '{ name: "server", val: 1 }',
+        inFlight: ['seq 1: C1 {name:"client", val:1}'],
+        history: ['seq 1: S1 {name:"server"}'],
+        wire: [
+          { dir: "a2r", text: "← delta S1 (seq=1)" },
+          { dir: "a2r", text: "← ack C1 (seq=1, server_seq=1)" }
+        ],
+        scratchTitle: "Authority OT fold (server-wins)",
+        scratch: [
+          "base_seq=0 < _tx_seq=1 → iterate seq_i in (0, 1].",
+          "transform_client_delta(C1, S1): drop colliding field 'name', keep 'val: 0→1'.",
+          "Apply {val: 1} → e1 becomes {name: \"server\", val: 1}.",
+          "Enqueue ack(seq=1) AFTER delta S1 in FIFO _outbound (never overtakes S1)."
+        ]
+      },
+      {
+        badge: "RECV REBASE", badgeClass: "peel",
+        text: "Receiver gets S1 while _in_flight=[C1]. Scratch-store peel/replay computes the exact move from (1,0) to (1,1) in one net diff, and Receiver enqueues ack(S1).",
+        rCoord: [1, 1], aCoord: [1, 1],
+        rCounters: ["_tx_seq=1", "_authority_seq=1"],
+        aCounters: ["_tx_seq=1", "_receiver_acked_seq=0"],
+        rStore: '{ name: "server", val: 1 }',
+        aStore: '{ name: "server", val: 1 }',
+        inFlight: ['seq 1 (rebased): {val: 0→1}'],
+        history: ['seq 1: S1 {name:"server"}'],
+        wire: [
+          { dir: "a2r", text: "← ack C1 (seq=1, server_seq=1)" },
+          { dir: "r2a", text: "→ ack S1 (seq=1)" }
+        ],
+        peel: true,
+        scratchTitle: "Scratch-store peel-apply-transform-rebase",
+        scratch: [
+          "Peel C1.reversed() on scratch → recover canonical base {name:\"v0\", val:0}.",
+          "Apply S1 on scratch → {name:\"server\", val:0}.",
+          "Transform C1 against S1 → {val:1}; re-apply → {name:\"server\", val:1}.",
+          "Emit ONE net diff {name:\"client\"→\"server\"} with origin=self.origin."
+        ]
+      },
+      {
+        badge: "ACKS DRAINED", badgeClass: "ok",
+        text: "Both stores already converged at (1,1) in the rebase step. Now the final ACKs arrive: Receiver pops C1 from _in_flight; Authority advances _receiver_acked_seq=1 and prunes history[1].",
+        rCoord: [1, 1], aCoord: [1, 1],
+        rCounters: ["_tx_seq=1", "_authority_seq=1"],
+        aCounters: ["_tx_seq=1", "_receiver_acked_seq=1"],
+        rStore: '{ name: "server", val: 1 }',
+        aStore: '{ name: "server", val: 1 }',
+        inFlight: [], history: [], wire: [],
+        converged: true,
+        scratchTitle: "Clean garbage collection",
+        scratch: [
+          "Receiver processed ack(C1) → _in_flight is now empty.",
+          "Authority processed ack(S1) → _delta_history is now empty.",
+          "Both stores match identically at (1, 1)."
+        ]
+      }
+    ]
+  },
+  {
+    id: "scenarioY",
+    label: "2. Scenario Y (Edit After S1)",
+    cols: 2,
+    rows: 1,
+    steps: [
+      {
+        badge: "CONCURRENT", badgeClass: "recv",
+        text: "Receiver sends stale C1 (name=\"stale\", base=0) while Authority sends S1 (name=\"srv\", seq=1).",
+        rCoord: [1, 0], aCoord: [0, 1],
+        rCounters: ["_tx_seq=1", "_authority_seq=0"],
+        aCounters: ["_tx_seq=1", "_receiver_acked_seq=0"],
+        rStore: '{ name: "stale", val: 0 }',
+        aStore: '{ name: "srv", val: 0 }',
+        inFlight: ['seq 1: C1 {name:"stale"}'],
+        history: ['seq 1: S1 {name:"srv"}'],
+        wire: [
+          { dir: "r2a", text: "→ delta C1 (seq=1, base=0)" },
+          { dir: "a2r", text: "← delta S1 (seq=1)" }
+        ],
+        scratchTitle: "Why old correction deltas broke Scenario Y",
+        scratch: [
+          "Watch what happens next when Receiver sees S1 and immediately writes a fresh edit C2 before ack(C1) arrives."
+        ]
+      },
+      {
+        badge: "RECV REBASE", badgeClass: "peel",
+        text: "S1 arrives at Receiver first. Peel/rebase drops colliding C1 (now empty in _in_flight) and updates Receiver to name=\"srv\", _authority_seq=1.",
+        rCoord: [1, 1], aCoord: [0, 1],
+        rCounters: ["_tx_seq=1", "_authority_seq=1"],
+        aCounters: ["_tx_seq=1", "_receiver_acked_seq=0"],
+        rStore: '{ name: "srv", val: 0 }',
+        aStore: '{ name: "srv", val: 0 }',
+        inFlight: ['seq 1 (rebased): ∅ (dropped)'],
+        history: ['seq 1: S1 {name:"srv"}'],
+        wire: [
+          { dir: "r2a", text: "→ delta C1 (seq=1, base=0)" },
+          { dir: "r2a", text: "→ ack S1 (seq=1)" }
+        ],
+        peel: true,
+        scratchTitle: "FIFO prevents ack(S1) overtaking C1",
+        scratch: [
+          "Peel C1 → base \"v0\", apply S1 → \"srv\", transform(C1, S1) → empty.",
+          "Because _outbound is FIFO, C1 (base=0) stays AHEAD of ack(S1) on the wire so Authority won't prune history[1] prematurely!"
+        ]
+      },
+      {
+        badge: "NEW EDIT C2", badgeClass: "recv",
+        text: "Before ack(C1) comes back, the user writes a fresh edit C2 (name=\"fresh\"). Because _authority_seq is 1, C2 is tagged base_seq=1 (AFTER S1!).",
+        rCoord: [2, 1], aCoord: [0, 1],
+        rCounters: ["_tx_seq=2", "_authority_seq=1"],
+        aCounters: ["_tx_seq=1", "_receiver_acked_seq=0"],
+        rStore: '{ name: "fresh", val: 0 }',
+        aStore: '{ name: "srv", val: 0 }',
+        inFlight: ['seq 1: ∅', 'seq 2: C2 {name:"fresh"}'],
+        history: ['seq 1: S1 {name:"srv"}'],
+        wire: [
+          { dir: "r2a", text: "→ delta C1 (seq=1, base=0)" },
+          { dir: "r2a", text: "→ ack S1 (seq=1)" },
+          { dir: "r2a", text: "→ delta C2 (seq=2, base=1)" }
+        ],
+        scratchTitle: "Why independent _authority_seq matters",
+        scratch: [
+          "C1 had base_seq=0; C2 has base_seq=1 because Receiver already incorporated S1.",
+          "An old server-pushed correction for C1 would have overwritten C2 back to \"srv\"!"
+        ]
+      },
+      {
+        badge: "AUTH OT", badgeClass: "auth",
+        text: "Authority processes C1 (base=0 < 1 → dropped against history[1]), then ack(S1) (prunes history[1]), then C2 (base=1 == _tx_seq=1 → no conflict, applied directly!).",
+        rCoord: [2, 1], aCoord: [2, 1],
+        rCounters: ["_tx_seq=2", "_authority_seq=1"],
+        aCounters: ["_tx_seq=1", "_receiver_acked_seq=1"],
+        rStore: '{ name: "fresh", val: 0 }',
+        aStore: '{ name: "fresh", val: 0 }',
+        inFlight: ['seq 1: ∅', 'seq 2: C2 {name:"fresh"}'],
+        history: [],
+        wire: [
+          { dir: "a2r", text: "← ack C1 (seq=1, server_seq=1)" },
+          { dir: "a2r", text: "← ack C2 (seq=2, server_seq=1)" }
+        ],
+        scratchTitle: "No correction delta = C2 survives cleanly",
+        scratch: [
+          "C1 (base=0) transformed against history[1] → empty → ack(C1) only (no correction delta!).",
+          "ack(S1) prunes history[1].",
+          "C2 (base=1 == _tx_seq=1) applies cleanly → name=\"fresh\"."
+        ]
+      },
+      {
+        badge: "CONVERGED", badgeClass: "ok",
+        text: "Receiver receives ack(C1) and ack(C2) and clears _in_flight. Both sides converge on {name: \"fresh\"}!",
+        rCoord: [2, 1], aCoord: [2, 1],
+        rCounters: ["_tx_seq=2", "_authority_seq=1"],
+        aCounters: ["_tx_seq=1", "_receiver_acked_seq=1"],
+        rStore: '{ name: "fresh", val: 0 }',
+        aStore: '{ name: "fresh", val: 0 }',
+        inFlight: [], history: [], wire: [],
+        converged: true,
+        scratchTitle: "Scenario Y solved",
+        scratch: [
+          "Both sides agree on {name: \"fresh\", val: 0} at (2, 1)."
+        ]
+      }
+    ]
+  },
+  {
+    id: "deleteRace",
+    label: "3. Delete vs. Update",
+    cols: 1,
+    rows: 1,
+    steps: [
+      {
+        badge: "CONCURRENT", badgeClass: "recv",
+        text: "Receiver optimistically deletes e1 (C1) while Authority updates e1.name=\"kept\" (S1). A naive receiver loses convergence (Python raises on the missing entity; TS silently skips the update and leaves e1 deleted)!",
+        rCoord: [1, 0], aCoord: [0, 1],
+        rCounters: ["_tx_seq=1", "_authority_seq=0"],
+        aCounters: ["_tx_seq=1", "_receiver_acked_seq=0"],
+        rStore: "(e1 deleted)", rDeleted: true,
+        aStore: '{ name: "kept", val: 0 }',
+        inFlight: ['seq 1: C1 delete(e1)'],
+        history: ['seq 1: S1 update(e1.name="kept")'],
+        wire: [
+          { dir: "r2a", text: "→ delta C1 delete(e1) (base=0)" },
+          { dir: "a2r", text: "← delta S1 update(e1) (seq=1)" }
+        ],
+        scratchTitle: "Entity-existence race",
+        scratch: [
+          "Receiver's live store no longer has e1, so applying update(e1) directly would fail."
+        ]
+      },
+      {
+        badge: "AUTH OT", badgeClass: "auth",
+        text: "Authority receives delete(e1) (base=0 < 1). Any create/delete collision drops the client op (server wins). Authority keeps e1 and enqueues ack(C1) AFTER S1.",
+        rCoord: [1, 0], aCoord: [1, 1],
+        rCounters: ["_tx_seq=1", "_authority_seq=0"],
+        aCounters: ["_tx_seq=1", "_receiver_acked_seq=0"],
+        rStore: "(e1 deleted)", rDeleted: true,
+        aStore: '{ name: "kept", val: 0 }',
+        inFlight: ['seq 1: C1 delete(e1)'],
+        history: ['seq 1: S1 update(e1.name="kept")'],
+        wire: [
+          { dir: "a2r", text: "← delta S1 update(e1) (seq=1)" },
+          { dir: "a2r", text: "← ack C1 (seq=1, server_seq=1)" }
+        ],
+        scratchTitle: "Authority rule: server wins on create/delete",
+        scratch: [
+          "transform_client_delta(delete(e1), update(e1)) → empty (delete dropped).",
+          "FIFO queue ensures S1 reaches Receiver BEFORE ack(C1) retires the delete from _in_flight!"
+        ]
+      },
+      {
+        badge: "RECV REBASE", badgeClass: "peel",
+        text: "Receiver gets S1 while _in_flight=[delete(e1)]. Peeling delete(e1).reversed() resurrects e1 in scratch, applies S1, drops C1, and emits Change.create(e1) to the live store!",
+        rCoord: [1, 1], aCoord: [1, 1],
+        rCounters: ["_tx_seq=1", "_authority_seq=1"],
+        aCounters: ["_tx_seq=1", "_receiver_acked_seq=0"],
+        rStore: '{ name: "kept", val: 0 }',
+        aStore: '{ name: "kept", val: 0 }',
+        inFlight: ['seq 1: ∅'],
+        history: ['seq 1: S1 update(e1.name="kept")'],
+        wire: [
+          { dir: "a2r", text: "← ack C1 (seq=1, server_seq=1)" },
+          { dir: "r2a", text: "→ ack S1 (seq=1)" }
+        ],
+        peel: true,
+        scratchTitle: "Scratch-store automatically turns update into create!",
+        scratch: [
+          "Peel delete(e1).reversed() (= create(e1 v0)) on scratch → e1 restored.",
+          "Apply S1 on scratch → e1 = {name:\"kept\", val:0}.",
+          "transform_client_delta(delete(e1), S1) → empty.",
+          "Diff live store (missing) → scratch (e1 kept) emits Change.create(e1)!"
+        ]
+      },
+      {
+        badge: "CONVERGED", badgeClass: "ok",
+        text: "ACKs clear _in_flight and history[1]. Both peers stay connected and converge on {name: \"kept\", val: 0}.",
+        rCoord: [1, 1], aCoord: [1, 1],
+        rCounters: ["_tx_seq=1", "_authority_seq=1"],
+        aCounters: ["_tx_seq=1", "_receiver_acked_seq=1"],
+        rStore: '{ name: "kept", val: 0 }',
+        aStore: '{ name: "kept", val: 0 }',
+        inFlight: [], history: [], wire: [],
+        converged: true,
+        scratchTitle: "No crash, no disconnect",
+        scratch: ["Both stores hold e1 = {name: \"kept\", val: 0}."]
+      }
+    ]
+  }
+];
+
+let curScenarioIdx = 0;
+let curStepIdx = 0;
+let timer = null;
+
+function renderTabs() {
+  const el = document.getElementById("scenarioTabs");
+  el.innerHTML = "";
+  SCENARIOS.forEach((sc, idx) => {
+    const btn = document.createElement("button");
+    btn.textContent = sc.label;
+    if (idx === curScenarioIdx) btn.classList.add("active");
+    btn.onclick = () => { stopPlay(); curScenarioIdx = idx; curStepIdx = 0; render(); };
+    el.appendChild(btn);
+  });
+}
+
+function renderGrid(sc, stepIdx) {
+  const svg = document.getElementById("gridSvg");
+  const padX = 48, padY = 26, cellW = sc.cols === 2 ? 78 : 116, cellH = 74;
+  const xOf = (c) => padX + c * cellW;
+  const yOf = (r) => padY + r * cellH;
+  const step = sc.steps[stepIdx];
+
+  let html = "";
+  // Axis labels
+  html += `<text x="${padX + (sc.cols * cellW) / 2}" y="14" text-anchor="middle" fill="var(--muted)" font-size="10" font-family="var(--mono)">Client ops →</text>`;
+  html += `<text x="14" y="${padY + (sc.rows * cellH) / 2 + 3}" text-anchor="middle" fill="var(--muted)" font-size="10" font-family="var(--mono)" transform="rotate(90 14 ${padY + (sc.rows * cellH) / 2})">Server ops →</text>`;
+
+  // Grid lines
+  for (let r = 0; r <= sc.rows; r++) {
+    html += `<line x1="${xOf(0)}" y1="${yOf(r)}" x2="${xOf(sc.cols)}" y2="${yOf(r)}" stroke="var(--border)" stroke-width="1.5" stroke-dasharray="3 3"/>`;
+  }
+  for (let c = 0; c <= sc.cols; c++) {
+    html += `<line x1="${xOf(c)}" y1="${yOf(0)}" x2="${xOf(c)}" y2="${yOf(sc.rows)}" stroke="var(--border)" stroke-width="1.5" stroke-dasharray="3 3"/>`;
+  }
+
+  // Traced paths up to stepIdx
+  const rPts = [];
+  const aPts = [];
+  for (let i = 0; i <= stepIdx; i++) {
+    const s = sc.steps[i];
+    rPts.push(`${xOf(s.rCoord[0])},${yOf(s.rCoord[1])}`);
+    aPts.push(`${xOf(s.aCoord[0])},${yOf(s.aCoord[1])}`);
+  }
+  if (rPts.length > 1) {
+    html += `<polyline points="${rPts.join(" ")}" fill="none" stroke="var(--recv)" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" opacity="0.75"/>`;
+  }
+  if (aPts.length > 1) {
+    html += `<polyline points="${aPts.join(" ")}" fill="none" stroke="var(--auth)" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" opacity="0.75"/>`;
+  }
+
+  // Nodes
+  for (let r = 0; r <= sc.rows; r++) {
+    for (let c = 0; c <= sc.cols; c++) {
+      const cx = xOf(c), cy = yOf(r);
+      html += `<circle cx="${cx}" cy="${cy}" r="5" fill="var(--bg)" stroke="var(--border)" stroke-width="1.5"/>`;
+      html += `<text x="${cx}" y="${cy + 18}" text-anchor="middle" fill="var(--muted)" font-size="10" font-family="var(--mono)">(${c},${r})</text>`;
+    }
+  }
+
+  // Live markers
+  const same = step.rCoord[0] === step.aCoord[0] && step.rCoord[1] === step.aCoord[1];
+  const rx = xOf(step.rCoord[0]) + (same ? -7 : 0);
+  const ry = yOf(step.rCoord[1]);
+  const ax = xOf(step.aCoord[0]) + (same ? 7 : 0);
+  const ay = yOf(step.aCoord[1]);
+
+  if (same && step.converged) {
+    html += `<circle cx="${xOf(step.rCoord[0])}" cy="${ry}" r="16" fill="var(--ok-bg)" stroke="var(--ok)" stroke-width="1.5"/>`;
+  }
+  html += `<circle cx="${rx}" cy="${ry}" r="8" fill="var(--recv)"/>`;
+  html += `<text x="${rx}" y="${ry + 3.5}" text-anchor="middle" fill="#fff" font-size="9" font-weight="700" font-family="var(--mono)">R</text>`;
+  html += `<circle cx="${ax}" cy="${ay}" r="8" fill="var(--auth)"/>`;
+  html += `<text x="${ax}" y="${ay + 3.5}" text-anchor="middle" fill="#fff" font-size="9" font-weight="700" font-family="var(--mono)">A</text>`;
+
+  svg.innerHTML = html;
+}
+
+function renderPills(elId, items, emptyText, highlight) {
+  const el = document.getElementById(elId);
+  el.innerHTML = "";
+  if (!items.length) {
+    const div = document.createElement("div");
+    div.className = "pill empty";
+    div.textContent = emptyText;
+    el.appendChild(div);
+    return;
+  }
+  items.forEach((txt) => {
+    const div = document.createElement("div");
+    div.className = "pill" + (highlight ? " peel-hl" : "");
+    div.textContent = txt;
+    el.appendChild(div);
+  });
+}
+
+function render() {
+  const sc = SCENARIOS[curScenarioIdx];
+  const step = sc.steps[curStepIdx];
+  renderTabs();
+
+  document.getElementById("stepCounter").textContent = `${curStepIdx + 1} / ${sc.steps.length}`;
+  document.getElementById("prevBtn").disabled = curStepIdx === 0;
+  document.getElementById("nextBtn").disabled = curStepIdx === sc.steps.length - 1;
+
+  const badge = document.getElementById("stepBadge");
+  badge.textContent = step.badge;
+  badge.className = `badge ${step.badgeClass}`;
+  document.getElementById("stepText").textContent = step.text;
+
+  document.getElementById("recvCoord").textContent = `(${step.rCoord[0]}, ${step.rCoord[1]})`;
+  document.getElementById("authCoord").textContent = `(${step.aCoord[0]}, ${step.aCoord[1]})`;
+
+  document.getElementById("recvCounters").innerHTML = step.rCounters.map(c => `<span class="counter">${c}</span>`).join("");
+  document.getElementById("authCounters").innerHTML = step.aCounters.map(c => `<span class="counter">${c}</span>`).join("");
+
+  const rStore = document.getElementById("recvStore");
+  rStore.textContent = step.rStore;
+  rStore.className = "store-box" + (step.rDeleted ? " deleted" : "");
+  document.getElementById("authStore").textContent = step.aStore;
+
+  document.getElementById("recvCard").className = "card recv-card" + (step.converged ? " converged" : "");
+  document.getElementById("authCard").className = "card auth-card" + (step.converged ? " converged" : "");
+
+  renderPills("recvInFlight", step.inFlight, "empty", Boolean(step.peel));
+  renderPills("authHistory", step.history, "empty (pruned)", false);
+
+  const wire = document.getElementById("wireMsgs");
+  wire.innerHTML = "";
+  if (!step.wire.length) {
+    const d = document.createElement("div");
+    d.className = "pill empty";
+    d.style.textAlign = "center";
+    d.textContent = "idle";
+    wire.appendChild(d);
+  } else {
+    step.wire.forEach((m) => {
+      const d = document.createElement("div");
+      d.className = `msg ${m.dir}`;
+      d.textContent = m.text;
+      wire.appendChild(d);
+    });
+  }
+
+  renderGrid(sc, curStepIdx);
+
+  const scratchCard = document.getElementById("scratchCard");
+  scratchCard.className = "scratch-card" + (step.peel ? " active-peel" : "");
+  document.getElementById("scratchTitle").textContent = step.scratchTitle;
+  document.getElementById("scratchSteps").innerHTML = step.scratch.map(s => `<li>${s}</li>`).join("");
+
+  const dots = document.getElementById("stepDots");
+  dots.innerHTML = "";
+  sc.steps.forEach((_, idx) => {
+    const d = document.createElement("button");
+    d.className = "dot" + (idx === curStepIdx ? " current" : "");
+    d.title = `Step ${idx + 1}`;
+    d.onclick = () => { stopPlay(); curStepIdx = idx; render(); };
+    dots.appendChild(d);
+  });
+}
+
+function stopPlay() {
+  if (timer !== null) {
+    clearInterval(timer);
+    timer = null;
+    document.getElementById("playBtn").textContent = "Play";
+  }
+}
+
+document.getElementById("prevBtn").onclick = () => { stopPlay(); if (curStepIdx > 0) { curStepIdx--; render(); } };
+document.getElementById("nextBtn").onclick = () => { stopPlay(); const sc = SCENARIOS[curScenarioIdx]; if (curStepIdx < sc.steps.length - 1) { curStepIdx++; render(); } };
+document.getElementById("resetBtn").onclick = () => { stopPlay(); curStepIdx = 0; render(); };
+document.getElementById("playBtn").onclick = () => {
+  if (timer !== null) { stopPlay(); return; }
+  const sc = SCENARIOS[curScenarioIdx];
+  if (curStepIdx >= sc.steps.length - 1) curStepIdx = 0;
+  document.getElementById("playBtn").textContent = "Pause";
+  render();
+  timer = setInterval(() => {
+    const s = SCENARIOS[curScenarioIdx];
+    if (curStepIdx < s.steps.length - 1) {
+      curStepIdx++;
+      render();
+    } else {
+      stopPlay();
+    }
+  }, 1900);
+};
+
+render();
+</script>
+</body>
+</html>
