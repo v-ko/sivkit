@@ -1,12 +1,77 @@
 // XMPP as the signaling channel between the devices of one account.
 import { $iq, $msg, $pres, Strophe } from "strophe.js";
-import { type DeviceIdentity, type Sealed, seal, unseal } from "./identity";
+import {
+  type DeviceIdentity,
+  type Sealed,
+  type UnsealFailureReason,
+  seal,
+  unsealDetailed,
+} from "./identity";
 import type { TrustedDevice, TrustStore } from "./trust";
 
 export type Account = { service: string; account: string; password: string };
 // `from` is the sender's public key. It selects the shared key for the sealed message.
 export type Envelope = { from: string; sealed: Sealed };
 export type SignalingStatus = "connecting" | "online" | "reconnecting" | "offline";
+export type RejectionReason = UnsealFailureReason | "unknown_sender";
+export type PeerRejection = {
+  reason: RejectionReason;
+  senderKey: string;
+  skewMs?: number;
+};
+
+type RejectionNotice = {
+  type: "rejected";
+  reason: RejectionReason;
+  senderKey: string;
+  skewMs?: number;
+};
+
+const REJECTION_REASONS = new Set<RejectionReason>([
+  "decrypt_failed",
+  "malformed",
+  "clock_skew",
+  "unknown_sender",
+]);
+
+function parseRejectionNotice(value: unknown): PeerRejection | null {
+  if (!value || typeof value !== "object") return null;
+  const raw = value as Record<string, unknown>;
+  if (raw.type !== "rejected") return null;
+  if (typeof raw.reason !== "string" || !REJECTION_REASONS.has(raw.reason as RejectionReason)) {
+    return null;
+  }
+  if (typeof raw.senderKey !== "string" || !raw.senderKey) return null;
+  if (raw.skewMs !== undefined && (typeof raw.skewMs !== "number" || !Number.isFinite(raw.skewMs))) {
+    return null;
+  }
+  const rejection: PeerRejection = {
+    reason: raw.reason as RejectionReason,
+    senderKey: raw.senderKey,
+  };
+  if (raw.skewMs !== undefined) rejection.skewMs = raw.skewMs;
+  return rejection;
+}
+
+function isEnvelope(value: unknown): value is Envelope {
+  if (!value || typeof value !== "object") return false;
+  const raw = value as Record<string, unknown>;
+  if (typeof raw.from !== "string" || !raw.from) return false;
+  if (!raw.sealed || typeof raw.sealed !== "object") return false;
+  const sealed = raw.sealed as Record<string, unknown>;
+  return typeof sealed.iv === "string" && typeof sealed.data === "string";
+}
+
+function formatRejection(rejection: PeerRejection): string {
+  if (rejection.reason === "clock_skew") {
+    const suffix =
+      rejection.skewMs !== undefined ? ` (${Math.round(Math.abs(rejection.skewMs) / 1000)}s)` : "";
+    return `clock skew${suffix}`;
+  }
+  if (rejection.reason === "decrypt_failed") return "decryption failed (key mismatch)";
+  if (rejection.reason === "unknown_sender") return "device not paired on peer";
+  return "malformed payload";
+}
 
 export type SignalingEvents = {
   log: (line: string) => void;
@@ -15,7 +80,11 @@ export type SignalingEvents = {
   // A message from a paired device.
   onMessage: (device: TrustedDevice, message: unknown) => Promise<void> | void;
   // An envelope from a key that is not paired, for example a pairing request.
-  onUnknownSender?: (envelope: Envelope) => Promise<void> | void;
+  // Return false to explicitly notify the peer with an "unknown_sender" rejection.
+  onUnknownSender?: (envelope: Envelope) => Promise<boolean | void> | boolean | void;
+  // Unauthenticated notice from the peer resource explaining why it rejected our message.
+  // Surface to the user without auto-deleting saved pairing state.
+  onRejected?: (rejection: PeerRejection) => Promise<void> | void;
   // Another password to try after a rejected login, for example after an unconfirmed change.
   onAuthFailed?: () => string | undefined;
 };
@@ -398,22 +467,74 @@ export class XmppSignaling {
     return true;
   }
 
+  private sendRejection(reason: RejectionReason, skewMs?: number): void {
+    if (!this.connection.authenticated || this.stopped) return;
+    const notice: RejectionNotice = {
+      type: "rejected",
+      reason,
+      senderKey: this.identity.publicKey,
+    };
+    if (skewMs !== undefined && Number.isFinite(skewMs)) {
+      notice.skewMs = skewMs;
+    }
+    this.connection.send(
+      $msg({ to: this.peerJid, type: "chat" })
+        .c("body")
+        .t(JSON.stringify(notice))
+        .up()
+        .c("no-store", { xmlns: HINTS_NS }),
+    );
+  }
+
   private async receive(text: string): Promise<void> {
-    const envelope = JSON.parse(text) as Envelope;
+    const parsed: unknown = JSON.parse(text);
+    const rejection = parseRejectionNotice(parsed);
+    if (rejection) {
+      if (this.stopped) return;
+      this.events.log(`peer rejected message: ${formatRejection(rejection)}`);
+      await this.events.onRejected?.(rejection);
+      return;
+    }
+    if (!isEnvelope(parsed)) {
+      return this.events.log("ignored a malformed signaling frame");
+    }
+    const envelope = parsed;
     const device = await this.trust.get(envelope.from);
     if (!device) {
-      if (this.events.onUnknownSender) return await this.events.onUnknownSender(envelope);
-      return this.events.log("ignored a message from an unknown key");
+      if (this.events.onUnknownSender) {
+        const accepted = await this.events.onUnknownSender(envelope);
+        if (accepted === false) this.sendRejection("unknown_sender");
+        return;
+      }
+      this.events.log("ignored a message from an unknown key");
+      this.sendRejection("unknown_sender");
+      return;
     }
-    const message = await unseal(await this.identity.sharedKey(device.publicKey), envelope.sealed);
-    if (message === null) return this.events.log(`ignored a message from ${device.name}: bad or too old`);
+    const result = await unsealDetailed(
+      await this.identity.sharedKey(device.publicKey),
+      envelope.sealed,
+    );
+    if (!result.ok) {
+      if (result.reason === "clock_skew") {
+        const skewSec = Math.round(Math.abs(result.skewMs) / 1000);
+        this.events.log(`rejected message from ${device.name}: clock skew (${skewSec}s)`);
+        this.sendRejection("clock_skew", result.skewMs);
+      } else if (result.reason === "decrypt_failed") {
+        this.events.log(`rejected message from ${device.name}: decryption failed (key mismatch)`);
+        this.sendRejection("decrypt_failed");
+      } else {
+        this.events.log(`rejected message from ${device.name}: malformed payload`);
+        this.sendRejection("malformed");
+      }
+      return;
+    }
     if (!this.markSeenIv(device.publicKey, envelope.sealed.iv)) {
       return this.events.log(`ignored a replayed message from ${device.name}`);
     }
     // The app can stop the signaling and remove the device while the message decrypts.
     if (this.stopped) return;
     const seen = { ...device, lastSeen: new Date().toISOString() };
-    await this.events.onMessage(seen, message);
+    await this.events.onMessage(seen, result.value);
     await this.trust.save(seen);
   }
 }

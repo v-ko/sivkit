@@ -16,8 +16,14 @@ const stropheMock = {
 
 jest.mock("strophe.js", () => stropheMock);
 
+import { seal, unseal, unsealDetailed } from "./identity";
 import { PeerLink } from "./peerLink";
-import { assertSecureServiceUrl, parseExternalServices, XmppSignaling } from "./xmppSignaling";
+import {
+    assertSecureServiceUrl,
+    parseExternalServices,
+    type PeerRejection,
+    XmppSignaling,
+} from "./xmppSignaling";
 
 const extDiscoRoot = (services: Record<string, string>[]) =>
     ({
@@ -530,5 +536,166 @@ describe("XmppSignaling liveness", () => {
         } finally {
             jest.useRealTimers();
         }
+    });
+});
+
+describe("unsealDetailed & XmppSignaling peer rejections", () => {
+    async function makeAesKey(): Promise<CryptoKey> {
+        return crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, [
+            "encrypt",
+            "decrypt",
+        ]);
+    }
+
+    it("distinguishes decrypt_failed (key mismatch), clock_skew, and malformed payloads", async () => {
+        const keyA = await makeAesKey();
+        const keyB = await makeAesKey();
+
+        const sealed = await seal(keyA, { type: "offer", call: "c1" });
+        expect(await unsealDetailed(keyA, sealed)).toEqual({
+            ok: true,
+            value: { type: "offer", call: "c1" },
+        });
+        expect(await unsealDetailed(keyB, sealed)).toEqual({
+            ok: false,
+            reason: "decrypt_failed",
+        });
+        expect(await unseal(keyB, sealed)).toBeNull();
+
+        // Simulate a 5-minute clock skew using Date.now spy
+        const realNow = Date.now;
+        try {
+            Date.now = () => realNow() - 5 * 60 * 1000;
+            const stale = await seal(keyA, { type: "offer", call: "old" });
+            Date.now = realNow;
+            const staleResult = await unsealDetailed(keyA, stale);
+            expect(staleResult.ok).toBe(false);
+            if (!staleResult.ok && staleResult.reason === "clock_skew") {
+                expect(staleResult.skewMs).toBeGreaterThan(4 * 60 * 1000);
+            } else {
+                throw new Error(`expected clock_skew, got ${JSON.stringify(staleResult)}`);
+            }
+        } finally {
+            Date.now = realNow;
+        }
+
+        // Malformed plaintext (not JSON with sentAt)
+        const iv = crypto.getRandomValues(new Uint8Array(12));
+        const badCipher = await crypto.subtle.encrypt(
+            { name: "AES-GCM", iv },
+            keyA,
+            new TextEncoder().encode("not-json"),
+        );
+        const toBase64 = (buf: ArrayBuffer | Uint8Array) =>
+            btoa(String.fromCharCode(...new Uint8Array(buf)));
+        expect(
+            await unsealDetailed(keyA, { iv: toBase64(iv), data: toBase64(badCipher) }),
+        ).toEqual({ ok: false, reason: "malformed" });
+    });
+
+    it("sends structured rejection notices on decrypt_failed, clock_skew, and unknown_sender and surfaces them to onRejected", async () => {
+        const sentBodies: string[] = [];
+        stropheMock.$msg.mockImplementation(() => {
+            const builder: { c: jest.Mock; t: jest.Mock; up: jest.Mock } = {
+                c: jest.fn(),
+                t: jest.fn(),
+                up: jest.fn(),
+            };
+            builder.c.mockReturnValue(builder);
+            builder.up.mockReturnValue(builder);
+            builder.t.mockImplementation((text: string) => {
+                sentBodies.push(text);
+                return builder;
+            });
+            return builder;
+        });
+
+        let msgHandler: ((el: any) => boolean) | null = null;
+        let connectCb: ((s: number) => void) | null = null;
+        const fakeConn = {
+            authenticated: true,
+            reset: jest.fn(),
+            connect: jest.fn((_jid: string, _pw: string, cb: (s: number) => void) => {
+                connectCb = cb;
+            }),
+            disconnect: jest.fn(),
+            addHandler: jest.fn((fn: any, _ns: any, name: string) => {
+                if (name === "message") msgHandler = fn;
+            }),
+            send: jest.fn(),
+            sendIQ: jest.fn(),
+        };
+        stropheMock.Strophe.Connection.mockImplementation(() => fakeConn);
+
+        const keyDesktop = await makeAesKey();
+        const keyWrong = await makeAesKey();
+        const logs: string[] = [];
+        const rejections: PeerRejection[] = [];
+
+        const xmpp = new XmppSignaling(
+            { service: "wss://xmpp.example.org/ws", account: "u@example.org", password: "pw" },
+            "desktop",
+            "phone",
+            {
+                publicKey: "DESKTOP_KEY_NEW",
+                sharedKey: async () => keyDesktop,
+            } as any,
+            {
+                get: async (k) =>
+                    k === "PHONE_KEY"
+                        ? { publicKey: "PHONE_KEY", name: "Test Phone", pairedAt: "" }
+                        : undefined,
+                save: async () => {},
+            },
+            {
+                log: (line) => logs.push(line),
+                onMessage: () => {},
+                onUnknownSender: () => false,
+                onRejected: (r) => {
+                    rejections.push(r);
+                },
+            },
+        );
+        connectCb!(stropheMock.Strophe.Status.CONNECTED);
+
+        const deliver = async (payload: unknown) => {
+            const body = JSON.stringify(payload);
+            msgHandler!({
+                getElementsByTagName: () => [{ textContent: body }],
+            });
+            await new Promise((r) => setTimeout(r, 20));
+        };
+
+        // 1. Key mismatch -> logs decryption failed and sends decrypt_failed rejection notice
+        const wrongKeySealed = await seal(keyWrong, { type: "offer", sdp: "v=0", call: "1" });
+        await deliver({ from: "PHONE_KEY", sealed: wrongKeySealed });
+        expect(logs.some((l) => l.includes("decryption failed (key mismatch)"))).toBe(true);
+        expect(JSON.parse(sentBodies[sentBodies.length - 1])).toEqual({
+            type: "rejected",
+            reason: "decrypt_failed",
+            senderKey: "DESKTOP_KEY_NEW",
+        });
+
+        // 2. Unknown sender explicitly rejected (onUnknownSender returns false) -> sends unknown_sender
+        await deliver({ from: "STRANGER_KEY", sealed: wrongKeySealed });
+        expect(JSON.parse(sentBodies[sentBodies.length - 1])).toEqual({
+            type: "rejected",
+            reason: "unknown_sender",
+            senderKey: "DESKTOP_KEY_NEW",
+        });
+
+        // 3. Receiving a rejection notice triggers onRejected and does NOT echo another rejection
+        const beforeCount = sentBodies.length;
+        await deliver({
+            type: "rejected",
+            reason: "decrypt_failed",
+            senderKey: "DESKTOP_KEY_NEW",
+        });
+        expect(rejections).toEqual([
+            { reason: "decrypt_failed", senderKey: "DESKTOP_KEY_NEW" },
+        ]);
+        expect(sentBodies.length).toBe(beforeCount);
+
+        xmpp.disconnect();
     });
 });

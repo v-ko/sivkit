@@ -2,6 +2,11 @@
 import { openDB } from "idb";
 
 export type Sealed = { iv: string; data: string };
+export type UnsealFailureReason = "decrypt_failed" | "malformed" | "clock_skew";
+export type UnsealResult<T> =
+  | { ok: true; value: T }
+  | { ok: false; reason: "decrypt_failed" | "malformed" }
+  | { ok: false; reason: "clock_skew"; skewMs: number };
 
 // One key pair per device, shared by all sivkit apps that run in the same storage.
 const databaseName = "sivkit-peers";
@@ -74,17 +79,37 @@ export async function seal(key: CryptoKey, value: unknown): Promise<Sealed> {
   return { iv: toBase64(iv), data: toBase64(data) };
 }
 
-// Returns null when the message was not sealed with this key, or when it is too old.
-export async function unseal<T>(key: CryptoKey, sealed: Sealed): Promise<T | null> {
+// Unseals and reports why decryption or validation failed (key mismatch vs clock skew vs malformed).
+export async function unsealDetailed<T>(key: CryptoKey, sealed: Sealed): Promise<UnsealResult<T>> {
+  let plain: ArrayBuffer;
   try {
-    const plain = await crypto.subtle.decrypt(
+    plain = await crypto.subtle.decrypt(
       { name: "AES-GCM", iv: fromBase64(sealed.iv) },
       key,
       fromBase64(sealed.data),
     );
-    const { sentAt, value } = JSON.parse(new TextDecoder().decode(plain)) as { sentAt: number; value: T };
-    return Math.abs(Date.now() - sentAt) <= maxMessageAge ? value : null;
   } catch {
-    return null;
+    return { ok: false, reason: "decrypt_failed" };
   }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(new TextDecoder().decode(plain));
+  } catch {
+    return { ok: false, reason: "malformed" };
+  }
+  if (!parsed || typeof parsed !== "object" || typeof (parsed as { sentAt?: unknown }).sentAt !== "number") {
+    return { ok: false, reason: "malformed" };
+  }
+  const { sentAt, value } = parsed as { sentAt: number; value: T };
+  const skewMs = Date.now() - sentAt;
+  if (Math.abs(skewMs) > maxMessageAge) {
+    return { ok: false, reason: "clock_skew", skewMs };
+  }
+  return { ok: true, value };
+}
+
+// Returns null when the message was not sealed with this key, or when it is too old.
+export async function unseal<T>(key: CryptoKey, sealed: Sealed): Promise<T | null> {
+  const result = await unsealDetailed<T>(key, sealed);
+  return result.ok ? result.value : null;
 }
