@@ -18,6 +18,12 @@ classifiers = [
 ]
 dependencies = ["attrs", "sqlalchemy", "websockets", "qasync"]
 
+[project.scripts]
+sivkit-dev-server = "sivkit.updater.dev_server:main"
+
+[tool.setuptools.packages.find]
+include = ["sivkit*"]
+
 [project.optional-dependencies]
 dev = ["pytest", "pytest-asyncio", "black", "isort", "pre-commit"]
 
